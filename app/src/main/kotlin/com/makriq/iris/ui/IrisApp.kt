@@ -240,11 +240,11 @@ private fun SignedInShell(
                 val orderedDevices = remember(accountState.devices, cameraOrder) {
                     CameraOrder.apply(accountState.devices, cameraOrder)
                 }
-                var isReorderingCameras by remember { mutableStateOf(false) }
+                var isDraggingCamera by remember { mutableStateOf(false) }
 
                 LaunchedEffect(orderedDevices.size, pagerState.currentPage) {
                     if (orderedDevices.size <= 1 || pagerState.currentPage != 0) {
-                        isReorderingCameras = false
+                        isDraggingCamera = false
                     }
                 }
 
@@ -258,7 +258,7 @@ private fun SignedInShell(
                 HorizontalPager(
                     state = pagerState,
                     beyondViewportPageCount = 1,
-                    userScrollEnabled = !isReorderingCameras,
+                    userScrollEnabled = !isDraggingCamera,
                     modifier = Modifier.fillMaxSize(),
                 ) { page ->
                     when (page) {
@@ -269,8 +269,7 @@ private fun SignedInShell(
                             thumbVersions = thumbVersions,
                             snapshots = container.snapshots,
                             refreshing = accountState.refreshing,
-                            reordering = isReorderingCameras,
-                            onReorderingChange = { isReorderingCameras = it },
+                            onDraggingChange = { isDraggingCamera = it },
                             onReorderCameras = appVm::setCameraOrder,
                             onOpenCamera = { device ->
                                 navController.navigate(LiveDest(serial = device.serial))

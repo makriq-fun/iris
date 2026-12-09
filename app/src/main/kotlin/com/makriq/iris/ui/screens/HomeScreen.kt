@@ -1,17 +1,10 @@
 package com.makriq.iris.ui.screens
 
-import androidx.activity.compose.BackHandler
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
@@ -29,24 +22,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Check
-import androidx.compose.material.icons.rounded.DragHandle
 import androidx.compose.material.icons.rounded.Group
-import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,13 +45,15 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,8 +79,7 @@ import com.makriq.iris.data.SnapshotStore
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.components.CameraStatusBadge
 import com.makriq.iris.ui.components.ExpressiveStateView
-import com.makriq.iris.ui.theme.LocalIrisSemantics
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import java.io.File
 
 @Composable
@@ -104,8 +90,7 @@ fun HomeScreen(
     thumbVersions: Map<String, Long>,
     snapshots: SnapshotStore,
     refreshing: Boolean,
-    reordering: Boolean,
-    onReorderingChange: (Boolean) -> Unit,
+    onDraggingChange: (Boolean) -> Unit = {},
     onReorderCameras: (List<String>) -> Unit,
     onOpenCamera: (CameraDevice) -> Unit,
     onRefresh: () -> Unit,
@@ -113,11 +98,88 @@ fun HomeScreen(
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
-    val canReorder = devices.size > 1
+    val density = LocalDensity.current
+    val edgeThresholdPx = with(density) { 96.dp.toPx() }
+    val maxAutoScrollPxPerSec = with(density) { 640.dp.toPx() }
 
-    BackHandler(enabled = reordering) {
-        onReorderingChange(false)
+    val currentDevices by rememberUpdatedState(devices)
+    val currentOnReorder by rememberUpdatedState(onReorderCameras)
+    val currentOnDraggingChange by rememberUpdatedState(onDraggingChange)
+
+    var draggedSerial by remember { mutableStateOf<String?>(null) }
+    var draggedOffset by remember { mutableFloatStateOf(0f) }
+    var pointerY by remember { mutableFloatStateOf(0f) }
+
+    DisposableEffect(Unit) {
+        onDispose { currentOnDraggingChange(false) }
+    }
+
+    fun checkAndApplySwap(serial: String) {
+        val list = currentDevices
+        val currentIndex = list.indexOfFirst { it.serial == serial }
+        if (currentIndex < 0) return
+
+        val visible = listState.layoutInfo.visibleItemsInfo
+        val draggedInfo = visible.firstOrNull { it.key == serial } ?: return
+        val visualCenter = draggedInfo.offset + draggedInfo.size / 2f + draggedOffset
+
+        if (draggedOffset > 0f && currentIndex < list.lastIndex) {
+            val nextInfo = visible.firstOrNull { it.index == currentIndex + 1 }
+            if (nextInfo != null && visualCenter > nextInfo.offset) {
+                val spacing = nextInfo.offset - (draggedInfo.offset + draggedInfo.size)
+                val firstIndex = listState.firstVisibleItemIndex
+                val firstOffset = listState.firstVisibleItemScrollOffset
+                currentOnReorder(CameraOrder.move(list.map { it.serial }, currentIndex, currentIndex + 1))
+                listState.requestScrollToItem(firstIndex, firstOffset)
+                draggedOffset -= (nextInfo.size + spacing)
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        } else if (draggedOffset < 0f && currentIndex > 0) {
+            val prevInfo = visible.firstOrNull { it.index == currentIndex - 1 }
+            if (prevInfo != null && visualCenter < prevInfo.offset + prevInfo.size) {
+                val firstIndex = listState.firstVisibleItemIndex
+                val firstOffset = listState.firstVisibleItemScrollOffset
+                currentOnReorder(CameraOrder.move(list.map { it.serial }, currentIndex, currentIndex - 1))
+                listState.requestScrollToItem(firstIndex, firstOffset)
+                draggedOffset += (draggedInfo.offset - prevInfo.offset)
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+        }
+    }
+
+    // Continuous smooth edge auto-scroll while holding a dragged card near top/bottom of the list.
+    LaunchedEffect(draggedSerial) {
+        val serial = draggedSerial ?: return@LaunchedEffect
+        var lastFrameNanos = 0L
+        while (isActive && draggedSerial == serial) {
+            val frameNanos = withFrameNanos { it }
+            val dtSec = if (lastFrameNanos == 0L) 0f else ((frameNanos - lastFrameNanos) / 1_000_000_000f).coerceAtMost(0.05f)
+            lastFrameNanos = frameNanos
+            if (dtSec <= 0f) continue
+
+            val viewportHeight = listState.layoutInfo.viewportSize.height.toFloat()
+            if (viewportHeight <= 0f) continue
+
+            val scrollFraction = when {
+                pointerY > viewportHeight - edgeThresholdPx && listState.canScrollForward -> {
+                    ((pointerY - (viewportHeight - edgeThresholdPx)) / edgeThresholdPx).coerceIn(0f, 1f)
+                }
+                pointerY < edgeThresholdPx && listState.canScrollBackward -> {
+                    -((edgeThresholdPx - pointerY) / edgeThresholdPx).coerceIn(0f, 1f)
+                }
+                else -> 0f
+            }
+
+            if (scrollFraction != 0f) {
+                val consumed = listState.scrollBy(scrollFraction * maxAutoScrollPxPerSec * dtSec)
+                if (consumed != 0f) {
+                    draggedOffset += consumed
+                    checkAndApplySwap(serial)
+                }
+            }
+        }
     }
 
     Scaffold(
@@ -127,57 +189,30 @@ fun HomeScreen(
         topBar = {
             LargeTopAppBar(
                 title = {
-                    Column {
-                        Text(
-                            text = if (reordering) "Порядок камер" else "Камеры",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    Text(
+                        text = "Камеры",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 },
                 actions = {
-                    if (reordering) {
-                        FilledTonalButton(
-                            onClick = { onReorderingChange(false) },
-                            shapes = ButtonDefaults.shapes(),
-                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                            modifier = Modifier.padding(end = 12.dp),
-                        ) {
-                            Icon(
-                                Icons.Rounded.Check,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
+                    IconButton(onClick = onRefresh, enabled = !refreshing) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
+                    }
+                    Surface(
+                        onClick = onOpenSettings,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier
+                            .padding(end = 12.dp)
+                            .size(38.dp),
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = login.take(1).uppercase(),
+                                style = MaterialTheme.typography.titleSmall,
                             )
-                            Spacer(Modifier.width(6.dp))
-                            Text("Готово")
-                        }
-                    } else {
-                        if (canReorder) {
-                            IconButton(onClick = { onReorderingChange(true) }) {
-                                Icon(
-                                    Icons.Rounded.SwapVert,
-                                    contentDescription = "Изменить порядок камер",
-                                )
-                            }
-                        }
-                        IconButton(onClick = onRefresh, enabled = !refreshing) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
-                        }
-                        Surface(
-                            onClick = onOpenSettings,
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier
-                                .padding(end = 12.dp)
-                                .size(38.dp),
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = login.take(1).uppercase(),
-                                    style = MaterialTheme.typography.titleSmall,
-                                )
-                            }
                         }
                     }
                 },
@@ -190,16 +225,14 @@ fun HomeScreen(
         },
         containerColor = MaterialTheme.colorScheme.background,
     ) { innerPadding ->
-        val contentModifier = Modifier
-            .fillMaxSize()
-            .padding(top = innerPadding.calculateTopPadding())
-
-        if (devices.isEmpty()) {
-            PullToRefreshBox(
-                isRefreshing = refreshing,
-                onRefresh = onRefresh,
-                modifier = contentModifier,
-            ) {
+        PullToRefreshBox(
+            isRefreshing = refreshing,
+            onRefresh = onRefresh,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = innerPadding.calculateTopPadding()),
+        ) {
+            if (devices.isEmpty()) {
                 ExpressiveStateView(
                     icon = Icons.Rounded.VideocamOff,
                     title = "Камер пока нет",
@@ -208,397 +241,71 @@ fun HomeScreen(
                     onAction = onRefresh,
                     modifier = Modifier.padding(top = 32.dp),
                 )
-            }
-        } else {
-            val effectsSpec = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
-            AnimatedContent(
-                targetState = reordering,
-                transitionSpec = { fadeIn(effectsSpec) togetherWith fadeOut(effectsSpec) },
-                modifier = contentModifier,
-                label = "homeReorderTransition",
-            ) { isReordering ->
-                if (isReordering) {
-                    ReorderableCameraList(
-                        devices = devices,
-                        statuses = statuses,
-                        thumbVersions = thumbVersions,
-                        snapshots = snapshots,
-                        onReorderCameras = onReorderCameras,
-                        bottomBarPadding = bottomBarPadding,
-                    )
-                } else {
-                    PullToRefreshBox(
-                        isRefreshing = refreshing,
-                        onRefresh = onRefresh,
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        LazyColumn(
-                            modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = 8.dp,
-                                bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
-                            ),
-                            verticalArrangement = Arrangement.spacedBy(16.dp),
-                        ) {
-                            items(devices, key = { it.serial }) { device ->
-                                val reachability = statuses[device.serial] ?: CameraReachability.CHECKING
-                                val thumbFile = snapshots.thumbnailFile(device.serial)
-                                val thumbVersion = thumbVersions[device.serial] ?: thumbFile.lastModified()
-                                CameraCard(
-                                    device = device,
-                                    status = reachability,
-                                    thumbnailFile = thumbFile.takeIf { it.exists() },
-                                    thumbnailVersion = thumbVersion,
-                                    onClick = { onOpenCamera(device) },
-                                    onLongClick = if (canReorder) {
-                                        {
-                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            onReorderingChange(true)
-                                        }
-                                    } else {
-                                        null
-                                    },
-                                    modifier = Modifier.animateItem(),
-                                )
-                            }
-                        }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { offset ->
+                                    if (currentDevices.size <= 1) return@detectDragGesturesAfterLongPress
+                                    val layoutInfo = listState.layoutInfo
+                                    val contentY = offset.y + layoutInfo.viewportStartOffset
+                                    val hit = layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                        contentY >= item.offset && contentY <= item.offset + item.size
+                                    }
+                                    val serial = hit?.key as? String ?: return@detectDragGesturesAfterLongPress
+                                    draggedSerial = serial
+                                    draggedOffset = 0f
+                                    pointerY = offset.y
+                                    currentOnDraggingChange(true)
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                },
+                                onDragEnd = {
+                                    draggedSerial = null
+                                    draggedOffset = 0f
+                                    currentOnDraggingChange(false)
+                                },
+                                onDragCancel = {
+                                    draggedSerial = null
+                                    draggedOffset = 0f
+                                    currentOnDraggingChange(false)
+                                },
+                                onDrag = { change, dragAmount ->
+                                    val serial = draggedSerial ?: return@detectDragGesturesAfterLongPress
+                                    change.consume()
+                                    draggedOffset += dragAmount.y
+                                    pointerY += dragAmount.y
+                                    checkAndApplySwap(serial)
+                                },
+                            )
+                        },
+                    contentPadding = PaddingValues(
+                        start = 16.dp,
+                        end = 16.dp,
+                        top = 8.dp,
+                        bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
+                    ),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    items(devices, key = { it.serial }) { device ->
+                        val isDragged = draggedSerial == device.serial
+                        val reachability = statuses[device.serial] ?: CameraReachability.CHECKING
+                        val thumbFile = snapshots.thumbnailFile(device.serial)
+                        val thumbVersion = thumbVersions[device.serial] ?: thumbFile.lastModified()
+                        CameraCard(
+                            device = device,
+                            status = reachability,
+                            thumbnailFile = thumbFile.takeIf { it.exists() },
+                            thumbnailVersion = thumbVersion,
+                            isDragged = isDragged,
+                            dragOffsetY = if (isDragged) draggedOffset else 0f,
+                            onClick = { onOpenCamera(device) },
+                            modifier = if (isDragged) Modifier else Modifier.animateItem(),
+                        )
                     }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReorderableCameraList(
-    devices: List<CameraDevice>,
-    statuses: Map<String, CameraReachability>,
-    thumbVersions: Map<String, Long>,
-    snapshots: SnapshotStore,
-    onReorderCameras: (List<String>) -> Unit,
-    bottomBarPadding: PaddingValues,
-) {
-    val listState = rememberLazyListState()
-    val haptic = LocalHapticFeedback.current
-    val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val edgeThresholdPx = with(density) { 64.dp.toPx() }
-    val autoScrollStepPx = with(density) { 14.dp.toPx() }
-
-    val currentDevices by rememberUpdatedState(devices)
-    val currentOnReorder by rememberUpdatedState(onReorderCameras)
-
-    var draggedSerial by remember { mutableStateOf<String?>(null) }
-    var draggedOffset by remember { mutableFloatStateOf(0f) }
-
-    fun handleDragStart(serial: String) {
-        draggedSerial = serial
-        draggedOffset = 0f
-        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-    }
-
-    fun handleDragDelta(serial: String, deltaY: Float) {
-        if (draggedSerial != serial) return
-        draggedOffset += deltaY
-
-        val list = currentDevices
-        val currentIndex = list.indexOfFirst { it.serial == serial }
-        if (currentIndex < 0) return
-
-        val layoutInfo = listState.layoutInfo
-        val visible = layoutInfo.visibleItemsInfo
-        val draggedInfo = visible.firstOrNull { it.key == serial } ?: return
-        val visualCenter = draggedInfo.offset + draggedInfo.size / 2f + draggedOffset
-
-        if (draggedOffset > 0f && currentIndex < list.lastIndex) {
-            val nextInfo = visible.firstOrNull { it.index == currentIndex + 1 }
-            if (nextInfo != null && visualCenter > nextInfo.offset + nextInfo.size / 2f) {
-                currentOnReorder(CameraOrder.move(list.map { it.serial }, currentIndex, currentIndex + 1))
-                draggedOffset -= (nextInfo.offset - draggedInfo.offset)
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }
-        } else if (draggedOffset < 0f && currentIndex > 0) {
-            val prevInfo = visible.firstOrNull { it.index == currentIndex - 1 }
-            if (prevInfo != null && visualCenter < prevInfo.offset + prevInfo.size / 2f) {
-                currentOnReorder(CameraOrder.move(list.map { it.serial }, currentIndex, currentIndex - 1))
-                draggedOffset += (draggedInfo.offset - prevInfo.offset)
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-            }
-        }
-
-        val visualTop = draggedInfo.offset + draggedOffset
-        val visualBottom = visualTop + draggedInfo.size
-        when {
-            visualBottom > layoutInfo.viewportEndOffset - edgeThresholdPx -> {
-                scope.launch { listState.scrollBy(autoScrollStepPx) }
-            }
-            visualTop < layoutInfo.viewportStartOffset + edgeThresholdPx -> {
-                scope.launch { listState.scrollBy(-autoScrollStepPx) }
-            }
-        }
-    }
-
-    fun handleDragEnd() {
-        draggedSerial = null
-        draggedOffset = 0f
-    }
-
-    Column(modifier = Modifier.fillMaxSize()) {
-        Text(
-            text = "Перетаскивайте за значок или меняйте порядок стрелками",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
-        )
-
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(
-                start = 16.dp,
-                end = 16.dp,
-                top = 6.dp,
-                bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
-            ),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            itemsIndexed(devices, key = { _, device -> device.serial }) { index, device ->
-                val isDragged = draggedSerial == device.serial
-                val reachability = statuses[device.serial] ?: CameraReachability.CHECKING
-                val thumbFile = snapshots.thumbnailFile(device.serial)
-                val thumbVersion = thumbVersions[device.serial] ?: thumbFile.lastModified()
-
-                ReorderableCameraRow(
-                    device = device,
-                    status = reachability,
-                    thumbnailFile = thumbFile.takeIf { it.exists() },
-                    thumbnailVersion = thumbVersion,
-                    canMoveUp = index > 0,
-                    canMoveDown = index < devices.lastIndex,
-                    isDragged = isDragged,
-                    dragOffsetY = if (isDragged) draggedOffset else 0f,
-                    onMoveUp = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onReorderCameras(CameraOrder.move(devices.map { it.serial }, index, index - 1))
-                    },
-                    onMoveDown = {
-                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onReorderCameras(CameraOrder.move(devices.map { it.serial }, index, index + 1))
-                    },
-                    onDragStart = { handleDragStart(device.serial) },
-                    onDragDelta = { delta -> handleDragDelta(device.serial, delta) },
-                    onDragEnd = ::handleDragEnd,
-                    modifier = if (isDragged) Modifier else Modifier.animateItem(),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ReorderableCameraRow(
-    device: CameraDevice,
-    status: CameraReachability,
-    thumbnailFile: File?,
-    thumbnailVersion: Long,
-    canMoveUp: Boolean,
-    canMoveDown: Boolean,
-    isDragged: Boolean,
-    dragOffsetY: Float,
-    onMoveUp: () -> Unit,
-    onMoveDown: () -> Unit,
-    onDragStart: () -> Unit,
-    onDragDelta: (Float) -> Unit,
-    onDragEnd: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val context = LocalContext.current
-    val semantics = LocalIrisSemantics.current
-    val scale by animateFloatAsState(
-        targetValue = if (isDragged) 1.02f else 1f,
-        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-        label = "reorderScale",
-    )
-    val elevation by animateDpAsState(
-        targetValue = if (isDragged) 10.dp else 1.dp,
-        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-        label = "reorderElevation",
-    )
-    val containerColor by animateColorAsState(
-        targetValue = if (isDragged) {
-            MaterialTheme.colorScheme.surfaceContainerHighest
-        } else {
-            MaterialTheme.colorScheme.surfaceContainerLow
-        },
-        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-        label = "reorderContainer",
-    )
-    val borderColor by animateColorAsState(
-        targetValue = if (isDragged) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            Color.Transparent
-        },
-        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
-        label = "reorderBorder",
-    )
-
-    val statusDotColor = when (status) {
-        CameraReachability.ONLINE -> semantics.online
-        CameraReachability.OFFLINE -> MaterialTheme.colorScheme.error
-        CameraReachability.CHECKING, CameraReachability.UNKNOWN -> MaterialTheme.colorScheme.outline
-    }
-
-    Surface(
-        shape = RoundedCornerShape(22.dp),
-        color = containerColor,
-        shadowElevation = elevation,
-        border = BorderStroke(1.5.dp, borderColor),
-        modifier = modifier
-            .fillMaxWidth()
-            .zIndex(if (isDragged) 1f else 0f)
-            .graphicsLayer {
-                translationY = dragOffsetY
-                scaleX = scale
-                scaleY = scale
-            }
-            .pointerInput(device.serial) {
-                detectDragGesturesAfterLongPress(
-                    onDragStart = { onDragStart() },
-                    onDragEnd = { onDragEnd() },
-                    onDragCancel = { onDragEnd() },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        onDragDelta(dragAmount.y)
-                    },
-                )
-            },
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 6.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Immediate drag handle (no long-press delay needed)
-            Box(
-                modifier = Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .pointerInput(device.serial) {
-                        detectDragGestures(
-                            onDragStart = { onDragStart() },
-                            onDragEnd = { onDragEnd() },
-                            onDragCancel = { onDragEnd() },
-                            onDrag = { change, dragAmount ->
-                                change.consume()
-                                onDragDelta(dragAmount.y)
-                            },
-                        )
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.DragHandle,
-                    contentDescription = "Перетащить",
-                    tint = if (isDragged) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                )
-            }
-
-            // Compact 16:9 thumbnail preview
-            Box(
-                modifier = Modifier
-                    .width(76.dp)
-                    .aspectRatio(16f / 10f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        Brush.linearGradient(
-                            listOf(
-                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
-                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
-                            ),
-                        ),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (thumbnailFile != null) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(thumbnailFile)
-                            .memoryCacheKey("thumb_${device.serial}_$thumbnailVersion")
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = device.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                } else {
-                    Icon(
-                        imageVector = Icons.Rounded.Videocam,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = device.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Spacer(Modifier.height(2.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(statusDotColor),
-                    )
-                    Text(
-                        text = if (device.shared) "Общая" else "Моё устройство",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            // Quick single-tap reorder buttons
-            IconButton(
-                onClick = onMoveUp,
-                enabled = canMoveUp,
-                modifier = Modifier.size(36.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowUp,
-                    contentDescription = "Переместить выше",
-                )
-            }
-            IconButton(
-                onClick = onMoveDown,
-                enabled = canMoveDown,
-                modifier = Modifier.size(36.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = "Переместить ниже",
-                )
             }
         }
     }
@@ -610,26 +317,43 @@ private fun CameraCard(
     status: CameraReachability,
     thumbnailFile: File?,
     thumbnailVersion: Long,
+    isDragged: Boolean,
+    dragOffsetY: Float,
     onClick: () -> Unit,
-    onLongClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val cardShape = RoundedCornerShape(28.dp)
+    val scale by animateFloatAsState(
+        targetValue = if (isDragged) 1.03f else 1f,
+        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
+        label = "cameraDragScale",
+    )
+    val elevation by animateDpAsState(
+        targetValue = if (isDragged) 14.dp else 1.dp,
+        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+        label = "cameraDragElevation",
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (isDragged) MaterialTheme.colorScheme.primary else Color.Transparent,
+        animationSpec = MaterialTheme.motionScheme.fastEffectsSpec(),
+        label = "cameraDragBorder",
+    )
 
-    ElevatedCard(
+    Surface(
+        onClick = onClick,
         shape = cardShape,
-        colors = CardDefaults.elevatedCardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        ),
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 1.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        shadowElevation = elevation,
+        border = BorderStroke(2.dp, borderColor),
         modifier = modifier
             .fillMaxWidth()
-            .clip(cardShape)
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            ),
+            .zIndex(if (isDragged) 1f else 0f)
+            .graphicsLayer {
+                translationY = dragOffsetY
+                scaleX = scale
+                scaleY = scale
+            },
     ) {
         Column {
             // 16:9 visual preview banner (cached last camera frame or clean tonal artwork)
