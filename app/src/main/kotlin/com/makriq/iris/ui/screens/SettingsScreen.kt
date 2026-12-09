@@ -18,23 +18,32 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.InstallMobile
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
-import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Sd
+import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LinearWavyProgressIndicator
+import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -51,11 +60,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.makriq.iris.data.ReleaseInfo
 import com.makriq.iris.data.ThemeMode
+import com.makriq.iris.data.UpdateState
 import com.makriq.iris.protocol.ams.AccountSession
 import com.makriq.iris.protocol.rps.StreamQuality
 import com.makriq.iris.ui.components.SectionHeader
 import com.makriq.iris.ui.components.segmentedItemShape
+import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -70,9 +82,15 @@ fun SettingsScreen(
     dynamicColor: Boolean,
     quality: StreamQuality,
     version: String,
+    updateState: UpdateState,
+    hasGitHubToken: Boolean,
     onTheme: (ThemeMode) -> Unit,
     onDynamicColor: (Boolean) -> Unit,
     onQuality: (StreamQuality) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: (ReleaseInfo) -> Unit,
+    onInstallUpdate: (ReleaseInfo, File) -> Unit,
+    onSaveGitHubToken: (String?) -> Unit,
     onForgetPassword: () -> Unit,
     onSignOut: () -> Unit,
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
@@ -80,6 +98,7 @@ fun SettingsScreen(
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
     var confirmSignOut by remember { mutableStateOf(false) }
     var confirmForgetPassword by remember { mutableStateOf(false) }
+    var showTokenDialog by remember { mutableStateOf(false) }
 
     Scaffold(
         modifier = Modifier
@@ -312,33 +331,152 @@ fun SettingsScreen(
             }
 
             Spacer(Modifier.height(24.dp))
-            SectionHeader("О приложении")
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(18.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            Icons.Rounded.Info,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(Modifier.width(10.dp))
+            SectionHeader("Обновления и о приложении")
+            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Surface(
+                    shape = segmentedItemShape(0, 2),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = when (updateState) {
+                                    is UpdateState.UpToDate -> Icons.Rounded.CheckCircle
+                                    is UpdateState.ReadyToInstall,
+                                    is UpdateState.NeedsInstallPermission,
+                                    -> Icons.Rounded.InstallMobile
+                                    else -> Icons.Rounded.SystemUpdate
+                                },
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = "Iris v$version",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = when (updateState) {
+                                        UpdateState.Idle -> "Обновления из GitHub Releases"
+                                        UpdateState.Checking -> "Проверка обновлений…"
+                                        is UpdateState.UpToDate -> "Установлена последняя версия"
+                                        is UpdateState.Available -> "Доступна версия ${updateState.release.tag}"
+                                        is UpdateState.Downloading -> {
+                                            val pct = (updateState.progress * 100).toInt()
+                                            "Скачивание ${updateState.release.tag} · $pct%"
+                                        }
+                                        is UpdateState.ReadyToInstall -> "Готово к установке (${updateState.release.tag})"
+                                        is UpdateState.NeedsInstallPermission -> "Разрешите установку из Iris и вернитесь"
+                                        is UpdateState.Error -> updateState.message
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (updateState is UpdateState.Error) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                            }
+                            if (updateState is UpdateState.Checking) {
+                                LoadingIndicator(modifier = Modifier.size(30.dp))
+                            }
+                        }
+
+                        if (updateState is UpdateState.Downloading) {
+                            Spacer(Modifier.height(14.dp))
+                            LinearWavyProgressIndicator(
+                                progress = { updateState.progress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+
+                        Spacer(Modifier.height(14.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            when (updateState) {
+                                is UpdateState.Available -> {
+                                    Button(
+                                        onClick = { onDownloadUpdate(updateState.release) },
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Скачать ${updateState.release.tag}")
+                                    }
+                                }
+                                is UpdateState.ReadyToInstall -> {
+                                    Button(
+                                        onClick = { onInstallUpdate(updateState.release, updateState.apkFile) },
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Icon(Icons.Rounded.InstallMobile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Установить")
+                                    }
+                                }
+                                is UpdateState.NeedsInstallPermission -> {
+                                    Button(
+                                        onClick = { onInstallUpdate(updateState.release, updateState.apkFile) },
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Text("Открыть настройки")
+                                    }
+                                }
+                                is UpdateState.Downloading -> Unit
+                                else -> {
+                                    FilledTonalButton(
+                                        onClick = onCheckUpdates,
+                                        enabled = updateState !is UpdateState.Checking,
+                                        shapes = ButtonDefaults.shapes(),
+                                    ) {
+                                        Text("Проверить", maxLines = 1)
+                                    }
+                                }
+                            }
+                            if ((updateState is UpdateState.Error && updateState.authRequired) || hasGitHubToken) {
+                                TextButton(onClick = { showTokenDialog = true }) {
+                                    Icon(Icons.Rounded.VpnKey, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Токен", maxLines = 1)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Surface(
+                    shape = segmentedItemShape(1, 2),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(18.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "О приложении",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
                         Text(
-                            text = "Iris $version",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onSurface,
+                            text = "Лёгкий клиент для камер iCSee с аппаратным декодированием HEVC. Работает напрямую через релей устройства без сторонних серверов, рекламы и подписок.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "Лёгкий клиент для камер iCSee с аппаратным декодированием HEVC. Работает напрямую через релей устройства без сторонних серверов, рекламы и подписок.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
 
@@ -389,6 +527,58 @@ fun SettingsScreen(
             dismissButton = {
                 TextButton(onClick = { confirmForgetPassword = false }) {
                     Text("Отмена")
+                }
+            },
+        )
+    }
+
+    if (showTokenDialog) {
+        var tokenInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showTokenDialog = false },
+            title = { Text("GitHub-токен") },
+            text = {
+                Column {
+                    Text(
+                        "Нужен только если репозиторий makriq-fun/iris остаётся приватным. Хранится в Android Keystore.",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    OutlinedTextField(
+                        value = tokenInput,
+                        onValueChange = { tokenInput = it },
+                        label = { Text("Personal Access Token") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showTokenDialog = false
+                        onSaveGitHubToken(tokenInput)
+                    },
+                    enabled = tokenInput.isNotBlank(),
+                ) {
+                    Text("Сохранить")
+                }
+            },
+            dismissButton = {
+                Row {
+                    if (hasGitHubToken) {
+                        TextButton(
+                            onClick = {
+                                showTokenDialog = false
+                                onSaveGitHubToken(null)
+                            },
+                        ) {
+                            Text("Удалить", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                    TextButton(onClick = { showTokenDialog = false }) {
+                        Text("Отмена")
+                    }
                 }
             },
         )

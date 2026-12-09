@@ -1,6 +1,7 @@
 package com.makriq.iris.data
 
 import android.content.Context
+import com.makriq.iris.BuildConfig
 import coil3.ImageLoader
 import coil3.disk.DiskCache
 import coil3.memory.MemoryCache
@@ -29,6 +30,7 @@ class AppContainer(context: Context) {
     val account = AccountRepository(ams, secureStore)
     val cameraStatus = CameraStatusRepository(status)
     val snapshots = SnapshotStore(appContext)
+    val updater = AppUpdater(appContext, http, BuildConfig.VERSION_NAME)
 
     /** Coil 3 image loader sharing our pinned TLS OkHttpClient + bounded disk/memory caches. */
     val imageLoader: ImageLoader = ImageLoader.Builder(appContext)

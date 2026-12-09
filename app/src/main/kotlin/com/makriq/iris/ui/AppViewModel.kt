@@ -7,11 +7,15 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import com.makriq.iris.data.AccountState
 import com.makriq.iris.data.AppContainer
 import com.makriq.iris.data.CameraReachability
+import com.makriq.iris.data.ReleaseInfo
 import com.makriq.iris.data.SignInResult
 import com.makriq.iris.data.ThemeMode
+import com.makriq.iris.data.UpdateState
 import com.makriq.iris.protocol.rps.StreamQuality
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.io.File
 
 class AppViewModel(val container: AppContainer) : ViewModel() {
 
@@ -26,13 +30,20 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     val quality: StateFlow<StreamQuality> = container.settings.quality
     val regionId: StateFlow<String> = container.settings.regionId
 
+    val updateState: StateFlow<UpdateState> = container.updater.state
+    val hasGitHubToken: StateFlow<Boolean> = container.updater.hasToken
+
+    private var updateJob: Job? = null
+
     init {
         viewModelScope.launch {
+            container.updater.init()
             container.account.restore()
             val signed = container.account.state.value as? AccountState.SignedIn
             if (signed != null && signed.devices.isNotEmpty()) {
-                container.cameraStatus.refreshAll(signed.devices)
+                launch { container.cameraStatus.refreshAll(signed.devices) }
             }
+            launch { container.updater.checkIfDue() }
         }
     }
 
@@ -54,6 +65,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun onAppResumed() {
+        container.updater.resumePendingInstallIfPermitted()
         viewModelScope.launch {
             container.account.refreshIfNeeded()
         }
@@ -68,6 +80,35 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
             }
         }
     }
+
+    fun checkForUpdates() {
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            container.updater.checkForUpdates(silent = false)
+        }
+    }
+
+    fun downloadUpdate(release: ReleaseInfo) {
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            container.updater.downloadAndInstall(release)
+        }
+    }
+
+    fun installDownloadedUpdate(release: ReleaseInfo, apkFile: File) {
+        container.updater.launchInstaller(release, apkFile)
+    }
+
+    fun setGitHubToken(token: String?) {
+        viewModelScope.launch {
+            container.updater.setGitHubToken(token)
+            if (!token.isNullOrBlank()) {
+                container.updater.checkForUpdates(silent = false)
+            }
+        }
+    }
+
+    fun dismissUpdatePrompt() = container.updater.dismissBanner()
 
     fun forgetPassword() {
         viewModelScope.launch { container.account.forgetPassword() }
