@@ -137,7 +137,7 @@ class CameraHub(
                     return false
                 }
                 is LoginOutcome.Failed -> {
-                    log.warn("iCSee login transport failure: {}", outcome.reason)
+                    log.warn("iCSee login transport failure: {} ({})", outcome.reason, outcome.cause?.toString() ?: "no cause")
                     return false
                 }
             }

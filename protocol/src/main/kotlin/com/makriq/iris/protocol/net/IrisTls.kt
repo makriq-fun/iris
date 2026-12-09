@@ -1,13 +1,13 @@
 package com.makriq.iris.protocol.net
 
 import okhttp3.OkHttpClient
+import okhttp3.internal.tls.OkHostnameVerifier
 import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
 import javax.net.ssl.TrustManagerFactory
@@ -52,7 +52,7 @@ object IrisTls {
 
     private fun nameVerifier(): HostnameVerifier = HostnameVerifier { host, session ->
         if (host !in PIN_ONLY_HOSTS) {
-            HttpsURLConnection.getDefaultHostnameVerifier().verify(host, session)
+            OkHostnameVerifier.verify(host, session)
         } else {
             val leaf = runCatching { session.peerCertificates.firstOrNull() }.getOrNull()
             leaf is X509Certificate && pin(leaf) in pins

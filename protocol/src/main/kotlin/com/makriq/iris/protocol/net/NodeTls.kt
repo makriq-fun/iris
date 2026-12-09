@@ -1,15 +1,12 @@
 package com.makriq.iris.protocol.net
 
 import okhttp3.OkHttpClient
-import java.security.KeyStore
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.HostnameVerifier
-import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
-import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
 /**
@@ -43,18 +40,8 @@ object NodeTls {
                     leaf is X509Certificate && IrisTls.pin(leaf) == cleanPin
                 },
             )
-        } else {
-            // Standard system trust & default hostname verifier
-            val factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
-            factory.init(null as KeyStore?)
-            val system = factory.trustManagers.filterIsInstance<X509TrustManager>().firstOrNull()
-            if (system != null) {
-                val sslContext = SSLContext.getInstance("TLS")
-                sslContext.init(null, arrayOf<TrustManager>(system), null)
-                builder.sslSocketFactory(sslContext.socketFactory, system)
-                builder.hostnameVerifier(HttpsURLConnection.getDefaultHostnameVerifier())
-            }
         }
+        // When cleanPin is null, OkHttp's built-in system TrustManager + OkHostnameVerifier apply.
 
         val cleanToken = bearerToken?.trim()?.takeIf { it.isNotEmpty() }
         if (cleanToken != null) {
