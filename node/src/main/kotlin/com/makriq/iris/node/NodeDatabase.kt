@@ -27,6 +27,7 @@ data class RecordingRow(
     val source: String,
     val filePath: String,
     val sdFileName: String,
+    val pinned: Boolean = false,
 )
 
 data class EventRow(
@@ -43,6 +44,7 @@ data class EventRow(
 data class StorageStats(
     val recordingCount: Int,
     val totalRecordingBytes: Long,
+    val pinnedRecordingCount: Int = 0,
 )
 
 /**
@@ -87,10 +89,15 @@ class NodeDatabase(dbFile: File) : Closeable {
                     trigger_kind TEXT NOT NULL,
                     source TEXT NOT NULL,
                     file_path TEXT NOT NULL,
-                    sd_file_name TEXT NOT NULL DEFAULT ''
+                    sd_file_name TEXT NOT NULL DEFAULT '',
+                    pinned INTEGER NOT NULL DEFAULT 0
                 );
                 """.trimIndent(),
             )
+            // Safe schema migration for existing v1.2.x databases
+            runCatching {
+                st.execute("ALTER TABLE recordings ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")
+            }
             st.execute(
                 "CREATE INDEX IF NOT EXISTS idx_recordings_serial_time ON recordings(serial, start_epoch_ms DESC);",
             )
@@ -204,8 +211,8 @@ class NodeDatabase(dbFile: File) : Closeable {
             """
             INSERT OR REPLACE INTO recordings(
                 id, serial, start_time, end_time, start_epoch_ms,
-                duration_seconds, size_bytes, trigger_kind, source, file_path, sd_file_name
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                duration_seconds, size_bytes, trigger_kind, source, file_path, sd_file_name, pinned
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, row.id)
@@ -219,35 +226,106 @@ class NodeDatabase(dbFile: File) : Closeable {
             ps.setString(9, row.source)
             ps.setString(10, row.filePath)
             ps.setString(11, row.sdFileName)
+            ps.setInt(12, if (row.pinned) 1 else 0)
             ps.executeUpdate()
         }
     }
 
-    fun listRecordingsInRange(serial: String, fromEpochMs: Long, toEpochMs: Long): List<RecordingRow> =
-        synchronized(lock) {
-            conn.prepareStatement(
-                """
-                SELECT id, serial, start_time, end_time, start_epoch_ms, duration_seconds,
-                       size_bytes, trigger_kind, source, file_path, sd_file_name
-                FROM recordings
-                WHERE serial = ? AND start_epoch_ms >= ? AND start_epoch_ms <= ?
-                ORDER BY start_epoch_ms DESC
-                """.trimIndent(),
-            ).use { ps ->
-                ps.setString(1, serial)
+    fun setRecordingPinned(id: String, pinned: Boolean): Boolean = synchronized(lock) {
+        conn.prepareStatement("UPDATE recordings SET pinned = ? WHERE id = ?").use { ps ->
+            ps.setInt(1, if (pinned) 1 else 0)
+            ps.setString(2, id)
+            ps.executeUpdate() > 0
+        }
+    }
+
+    fun listRecordingsInRange(
+        serial: String,
+        fromEpochMs: Long,
+        toEpochMs: Long,
+        pinnedOnly: Boolean = false,
+    ): List<RecordingRow> = synchronized(lock) {
+        val sql = if (pinnedOnly) {
+            """
+            SELECT id, serial, start_time, end_time, start_epoch_ms, duration_seconds,
+                   size_bytes, trigger_kind, source, file_path, sd_file_name, pinned
+            FROM recordings
+            WHERE serial = ? AND pinned = 1
+            ORDER BY start_epoch_ms DESC
+            """.trimIndent()
+        } else {
+            """
+            SELECT id, serial, start_time, end_time, start_epoch_ms, duration_seconds,
+                   size_bytes, trigger_kind, source, file_path, sd_file_name, pinned
+            FROM recordings
+            WHERE serial = ? AND start_epoch_ms >= ? AND start_epoch_ms <= ?
+            ORDER BY start_epoch_ms DESC
+            """.trimIndent()
+        }
+        conn.prepareStatement(sql).use { ps ->
+            ps.setString(1, serial)
+            if (!pinnedOnly) {
                 ps.setLong(2, fromEpochMs)
                 ps.setLong(3, toEpochMs)
-                ps.executeQuery().use { rs ->
-                    buildList { while (rs.next()) add(rs.toRecordingRow()) }
+            }
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.toRecordingRow()) }
+            }
+        }
+    }
+
+    fun listRecordingTimestamps(serial: String): List<Pair<Long, Boolean>> = synchronized(lock) {
+        conn.prepareStatement(
+            "SELECT start_epoch_ms, pinned FROM recordings WHERE serial = ? ORDER BY start_epoch_ms DESC",
+        ).use { ps ->
+            ps.setString(1, serial)
+            ps.executeQuery().use { rs ->
+                buildList {
+                    while (rs.next()) {
+                        add(rs.getLong(1) to (rs.getInt(2) != 0))
+                    }
                 }
             }
         }
+    }
+
+    fun findRecordingCovering(
+        serial: String,
+        targetEpochMs: Long,
+        toleranceMs: Long = 15_000L,
+    ): RecordingRow? = synchronized(lock) {
+        // Search recordings that started within 1 hour before target and up to tolerance after target.
+        conn.prepareStatement(
+            """
+            SELECT id, serial, start_time, end_time, start_epoch_ms, duration_seconds,
+                   size_bytes, trigger_kind, source, file_path, sd_file_name, pinned
+            FROM recordings
+            WHERE serial = ? AND start_epoch_ms >= ? AND start_epoch_ms <= ?
+            ORDER BY start_epoch_ms DESC
+            LIMIT 20
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, serial)
+            ps.setLong(2, targetEpochMs - 3_600_000L)
+            ps.setLong(3, targetEpochMs + toleranceMs)
+            ps.executeQuery().use { rs ->
+                val candidates = buildList { while (rs.next()) add(rs.toRecordingRow()) }
+                candidates.firstOrNull { row ->
+                    val endMs = row.startEpochMs + row.durationSeconds.coerceAtLeast(1) * 1_000L
+                    targetEpochMs in (row.startEpochMs - 3_000L)..(endMs + 3_000L)
+                } ?: candidates.firstOrNull { row ->
+                    val endMs = row.startEpochMs + row.durationSeconds.coerceAtLeast(1) * 1_000L
+                    targetEpochMs in (row.startEpochMs - toleranceMs)..(endMs + toleranceMs)
+                }
+            }
+        }
+    }
 
     fun getRecording(id: String): RecordingRow? = synchronized(lock) {
         conn.prepareStatement(
             """
             SELECT id, serial, start_time, end_time, start_epoch_ms, duration_seconds,
-                   size_bytes, trigger_kind, source, file_path, sd_file_name
+                   size_bytes, trigger_kind, source, file_path, sd_file_name, pinned
             FROM recordings WHERE id = ?
             """.trimIndent(),
         ).use { ps ->
@@ -267,12 +345,13 @@ class NodeDatabase(dbFile: File) : Closeable {
         }
     }
 
+    /** Returns oldest UNPINNED recordings eligible for retention cleanup. */
     fun listOldestRecordings(limit: Int = 500): List<RecordingRow> = synchronized(lock) {
         conn.prepareStatement(
             """
             SELECT id, serial, start_time, end_time, start_epoch_ms, duration_seconds,
-                   size_bytes, trigger_kind, source, file_path, sd_file_name
-            FROM recordings ORDER BY start_epoch_ms ASC LIMIT ?
+                   size_bytes, trigger_kind, source, file_path, sd_file_name, pinned
+            FROM recordings WHERE pinned = 0 ORDER BY start_epoch_ms ASC LIMIT ?
             """.trimIndent(),
         ).use { ps ->
             ps.setInt(1, limit)
@@ -291,8 +370,10 @@ class NodeDatabase(dbFile: File) : Closeable {
 
     fun storageStats(): StorageStats = synchronized(lock) {
         conn.createStatement().use { st ->
-            st.executeQuery("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM recordings").use { rs ->
-                if (rs.next()) StorageStats(rs.getInt(1), rs.getLong(2)) else StorageStats(0, 0L)
+            st.executeQuery(
+                "SELECT COUNT(*), COALESCE(SUM(size_bytes), 0), COALESCE(SUM(CASE WHEN pinned != 0 THEN 1 ELSE 0 END), 0) FROM recordings",
+            ).use { rs ->
+                if (rs.next()) StorageStats(rs.getInt(1), rs.getLong(2), rs.getInt(3)) else StorageStats(0, 0L, 0)
             }
         }
     }
@@ -330,6 +411,21 @@ class NodeDatabase(dbFile: File) : Closeable {
         ).use { ps ->
             ps.setString(1, serial)
             ps.setInt(2, limit.coerceIn(1, 500))
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.toEventRow()) }
+            }
+        }
+    }
+
+    fun listEventsSince(sinceEpochMs: Long, limit: Int = 50): List<EventRow> = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path
+            FROM events WHERE epoch_ms > ? ORDER BY epoch_ms ASC LIMIT ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setLong(1, sinceEpochMs)
+            ps.setInt(2, limit.coerceIn(1, 200))
             ps.executeQuery().use { rs ->
                 buildList { while (rs.next()) add(rs.toEventRow()) }
             }
@@ -386,6 +482,7 @@ class NodeDatabase(dbFile: File) : Closeable {
         source = getString(9),
         filePath = getString(10),
         sdFileName = getString(11),
+        pinned = getInt(12) != 0,
     )
 
     private fun java.sql.ResultSet.toEventRow() = EventRow(

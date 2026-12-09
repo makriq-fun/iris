@@ -1,5 +1,6 @@
 package com.makriq.iris.ui.screens
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DirectionsCar
@@ -43,6 +46,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import com.makriq.iris.media.ArchiveItem
 import com.makriq.iris.ui.ArchiveUiState
@@ -56,13 +60,18 @@ import java.util.Locale
 fun ArchiveBottomSheet(
     state: ArchiveUiState,
     onSelectDay: (LocalDate) -> Unit,
+    onSetPinnedOnly: (Boolean) -> Unit,
     onPlay: (ArchiveItem) -> Unit,
+    onTogglePin: (ArchiveItem) -> Unit,
     onDownload: (ArchiveItem) -> Unit,
     onRetry: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val days = remember { (0L until 14L).map { LocalDate.now().minusDays(it) } }
+    val days = remember(state.availableDays) {
+        val recent = (0L until 14L).map { LocalDate.now().minusDays(it) }
+        (recent + state.availableDays.keys).distinct().sortedDescending()
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -89,7 +98,11 @@ fun ArchiveBottomSheet(
                     )
                     Text(
                         text = if (state.isNodeArchive) {
-                            "Записи на сервере Iris Node"
+                            if (state.pinnedOnly) {
+                                "Закреплённые записи не удаляются автоматически"
+                            } else {
+                                "Записи на сервере Iris Node"
+                            }
                         } else {
                             "Записи, сохранённые на камере"
                         },
@@ -106,17 +119,51 @@ fun ArchiveBottomSheet(
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
+            // Days & Pinned filter row
             LazyRow(
                 contentPadding = PaddingValues(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                if (state.isNodeArchive) {
+                    item(key = "pinned_filter") {
+                        FilterChip(
+                            selected = state.pinnedOnly,
+                            onClick = { onSetPinnedOnly(!state.pinnedOnly) },
+                            label = { Text("Закреплённые") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (state.pinnedOnly) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                        )
+                    }
+                }
                 items(days, key = { it.toString() }) { date ->
+                    val dayInfo = state.availableDays[date]
+                    val hasRecordings = dayInfo != null && dayInfo.count > 0
                     FilterChip(
-                        selected = date == state.day,
+                        selected = !state.pinnedOnly && date == state.day,
                         onClick = { onSelectDay(date) },
-                        label = { Text(formatDayChip(date)) },
+                        label = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(formatDayChip(date))
+                                if (hasRecordings) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary),
+                                    )
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -148,12 +195,16 @@ fun ArchiveBottomSheet(
 
                     state.recordings.isEmpty() -> {
                         ExpressiveStateView(
-                            icon = if (state.isNodeArchive) Icons.Rounded.Dns else Icons.Rounded.SdStorage,
-                            title = "Записей нет",
-                            detail = if (state.isNodeArchive) {
-                                "За выбранный день на сервере Iris Node записей не найдено."
-                            } else {
-                                "За выбранный день на карте памяти камеры записей не найдено."
+                            icon = when {
+                                state.pinnedOnly -> Icons.Outlined.BookmarkBorder
+                                state.isNodeArchive -> Icons.Rounded.Dns
+                                else -> Icons.Rounded.SdStorage
+                            },
+                            title = if (state.pinnedOnly) "Нет закреплённых записей" else "Записей нет",
+                            detail = when {
+                                state.pinnedOnly -> "Нажмите на значок закладки у важного ролика, чтобы защитить его от автоудаления."
+                                state.isNodeArchive -> "За выбранный день на сервере Iris Node записей не найдено."
+                                else -> "За выбранный день на карте памяти камеры записей не найдено."
                             },
                         )
                     }
@@ -170,10 +221,14 @@ fun ArchiveBottomSheet(
                             ) { idx, item ->
                                 RecordingRow(
                                     item = item,
+                                    showDate = state.pinnedOnly,
                                     downloading = item.nodeRecordingId != null &&
                                         state.downloadingId == item.nodeRecordingId,
+                                    pinning = item.nodeRecordingId != null &&
+                                        state.pinningId == item.nodeRecordingId,
                                     shape = segmentedItemShape(idx, state.recordings.size),
                                     onClick = { onPlay(item) },
+                                    onTogglePin = { onTogglePin(item) },
                                     onDownload = { onDownload(item) },
                                 )
                                 if (idx < state.recordings.lastIndex) {
@@ -191,9 +246,12 @@ fun ArchiveBottomSheet(
 @Composable
 private fun RecordingRow(
     item: ArchiveItem,
+    showDate: Boolean,
     downloading: Boolean,
+    pinning: Boolean,
     shape: androidx.compose.ui.graphics.Shape,
     onClick: () -> Unit,
+    onTogglePin: () -> Unit,
     onDownload: () -> Unit,
 ) {
     val entry = item.entry
@@ -204,14 +262,14 @@ private fun RecordingRow(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
-            modifier = Modifier.padding(14.dp),
+            modifier = Modifier.padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Surface(
                 shape = CircleShape,
                 color = MaterialTheme.colorScheme.primaryContainer,
                 contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(44.dp),
+                modifier = Modifier.size(42.dp),
             ) {
                 Box(contentAlignment = Alignment.Center) {
                     Icon(
@@ -220,10 +278,14 @@ private fun RecordingRow(
                     )
                 }
             }
-            Spacer(Modifier.width(14.dp))
+            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = formatTimeRange(entry.startTime, entry.endTime),
+                    text = if (showDate) {
+                        "${entry.startTime.substringBefore(' ')} · ${formatTimeRange(entry.startTime, entry.endTime)}"
+                    } else {
+                        formatTimeRange(entry.startTime, entry.endTime)
+                    },
                     style = MaterialTheme.typography.titleSmall.copy(fontFeatureSettings = "tnum"),
                     color = MaterialTheme.colorScheme.onSurface,
                 )
@@ -253,11 +315,29 @@ private fun RecordingRow(
             }
             if (item.isNodeRecording) {
                 IconButton(
+                    onClick = onTogglePin,
+                    enabled = !pinning,
+                ) {
+                    if (pinning) {
+                        LoadingIndicator(modifier = Modifier.size(20.dp))
+                    } else {
+                        Icon(
+                            imageVector = if (item.pinned) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                            contentDescription = if (item.pinned) "Открепить" else "Закрепить",
+                            tint = if (item.pinned) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                }
+                IconButton(
                     onClick = onDownload,
                     enabled = !downloading,
                 ) {
                     if (downloading) {
-                        LoadingIndicator(modifier = Modifier.size(22.dp))
+                        LoadingIndicator(modifier = Modifier.size(20.dp))
                     } else {
                         Icon(
                             imageVector = Icons.Rounded.Download,

@@ -1,13 +1,20 @@
 package com.makriq.iris.ui.screens
 
+import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -25,21 +32,26 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MailOutline
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -49,6 +61,7 @@ import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalToggleButton
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
@@ -58,6 +71,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -75,24 +89,37 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.makriq.iris.data.SignInResult
 import com.makriq.iris.protocol.ams.AmsRegions
 import com.makriq.iris.protocol.node.NodeConnectionUri
 import com.makriq.iris.ui.components.IrisEmblem
+import com.makriq.iris.ui.components.QrScannerDialog
 import kotlinx.coroutines.launch
 
-private enum class AuthMode { ICSEE, NODE }
+private enum class AuthMode { NODE, ICSEE }
 
 @Composable
 fun LoginScreen(
     initialRegionId: String,
     notice: String?,
+    pendingNodeUri: NodeConnectionUri? = null,
+    onConsumePendingNodeUri: () -> Unit = {},
     onSignIn: suspend (login: String, password: String, regionId: String, remember: Boolean) -> SignInResult,
     onSignInNode: suspend (baseUrl: String, token: String, tlsPin: String?) -> SignInResult,
 ) {
-    var authMode by rememberSaveable { mutableStateOf(AuthMode.ICSEE) }
+    var authMode by rememberSaveable { mutableStateOf(AuthMode.NODE) }
+
+    // Iris Node fields
+    var nodeUrl by rememberSaveable { mutableStateOf("") }
+    var nodeToken by rememberSaveable { mutableStateOf("") }
+    var nodeTlsPin by rememberSaveable { mutableStateOf("") }
+    var revealToken by remember { mutableStateOf(false) }
+    var showTlsAdvanced by rememberSaveable { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
 
     // iCSee fields
     var login by rememberSaveable { mutableStateOf("") }
@@ -100,12 +127,7 @@ fun LoginScreen(
     var regionId by rememberSaveable { mutableStateOf(initialRegionId) }
     var revealPassword by remember { mutableStateOf(false) }
     var rememberPassword by rememberSaveable { mutableStateOf(true) }
-
-    // Iris Node fields
-    var nodeUrl by rememberSaveable { mutableStateOf("") }
-    var nodeToken by rememberSaveable { mutableStateOf("") }
-    var nodeTlsPin by rememberSaveable { mutableStateOf("") }
-    var revealToken by remember { mutableStateOf(false) }
+    var showRegionPicker by rememberSaveable { mutableStateOf(false) }
 
     var loading by remember { mutableStateOf(false) }
     var errorTitle by remember { mutableStateOf<String?>(null) }
@@ -116,36 +138,18 @@ fun LoginScreen(
     val focusManager = LocalFocusManager.current
 
     val regionOptions = remember {
-        listOf("auto" to "Авто") + AmsRegions.all.map { it.id to it.id.uppercase() }
+        listOf("auto" to "Авто") + AmsRegions.all.map { it.id to it.title }
     }
 
     fun applyConnectionUri(raw: String): Boolean {
         val parsed = NodeConnectionUri.parse(raw) ?: return false
+        authMode = AuthMode.NODE
         nodeUrl = parsed.baseUrl
         nodeToken = parsed.token
         nodeTlsPin = parsed.tlsPin.orEmpty()
         errorTitle = null
         errorHint = null
         return true
-    }
-
-    val submitIcsee: () -> Unit = {
-        if (!loading && login.isNotBlank() && password.isNotBlank()) {
-            focusManager.clearFocus()
-            loading = true
-            errorTitle = null
-            errorHint = null
-            scope.launch {
-                when (val result = onSignIn(login, password, regionId, rememberPassword)) {
-                    is SignInResult.Success -> Unit
-                    is SignInResult.Failure -> {
-                        errorTitle = result.message
-                        errorHint = result.hint
-                    }
-                }
-                loading = false
-            }
-        }
     }
 
     val submitNode: () -> Unit = {
@@ -167,6 +171,61 @@ fun LoginScreen(
         }
     }
 
+    val submitIcsee: () -> Unit = {
+        if (!loading && login.isNotBlank() && password.isNotBlank()) {
+            focusManager.clearFocus()
+            loading = true
+            errorTitle = null
+            errorHint = null
+            scope.launch {
+                when (val result = onSignIn(login, password, regionId, rememberPassword)) {
+                    is SignInResult.Success -> Unit
+                    is SignInResult.Failure -> {
+                        errorTitle = result.message
+                        errorHint = result.hint
+                    }
+                }
+                loading = false
+            }
+        }
+    }
+
+    // Handle incoming iris://node?... deep link (from system camera QR scan or messenger tap)
+    LaunchedEffect(pendingNodeUri) {
+        if (pendingNodeUri != null) {
+            authMode = AuthMode.NODE
+            nodeUrl = pendingNodeUri.baseUrl
+            nodeToken = pendingNodeUri.token
+            nodeTlsPin = pendingNodeUri.tlsPin.orEmpty()
+            errorTitle = null
+            errorHint = null
+            onConsumePendingNodeUri()
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            showQrScanner = true
+        } else {
+            errorTitle = "Нужен доступ к камере"
+            errorHint = "Разрешите доступ к камере для сканирования QR или вставьте ссылку iris:// из буфера."
+        }
+    }
+
+    val openQrScanner: () -> Unit = {
+        val hasPerm = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CAMERA,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            showQrScanner = true
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+    }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background,
@@ -178,35 +237,29 @@ fun LoginScreen(
                 .navigationBarsPadding()
                 .imePadding()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 24.dp),
+                .padding(horizontal = 20.dp, vertical = 20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                IrisEmblem(size = 46.dp)
-                Text(
-                    text = "Iris",
-                    style = MaterialTheme.typography.headlineMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
-                )
-            }
+            Spacer(Modifier.height(14.dp))
 
-            Spacer(Modifier.height(28.dp))
+            // Clean centered brand header
+            IrisEmblem(size = 64.dp)
+            Spacer(Modifier.height(14.dp))
             Text(
-                text = "Ваши камеры,\nбез лишнего.",
-                style = MaterialTheme.typography.displayMedium,
+                text = "Iris",
+                style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onBackground,
             )
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
-                text = if (authMode == AuthMode.ICSEE) {
-                    "Прямой доступ к камерам iCSee: видео, звук, поворот, события и архив без рекламы и подписок."
+                text = if (authMode == AuthMode.NODE) {
+                    "Подключение к вашему серверу Iris Node"
                 } else {
-                    "Подключение к вашему серверу Iris Node: прямой эфир, архив записей и события без входа в iCSee."
+                    "Прямой вход в облачный аккаунт iCSee"
                 },
-                style = MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
             )
 
             AnimatedVisibility(
@@ -218,7 +271,7 @@ fun LoginScreen(
                     Surface(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 20.dp),
+                            .padding(top = 16.dp),
                         shape = RoundedCornerShape(18.dp),
                         color = MaterialTheme.colorScheme.tertiaryContainer,
                         contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
@@ -237,27 +290,11 @@ fun LoginScreen(
 
             Spacer(Modifier.height(24.dp))
 
-            // Clean M3 Expressive source selector: iCSee | Iris Node
+            // Mode selector pill
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
             ) {
-                FilledTonalToggleButton(
-                    checked = authMode == AuthMode.ICSEE,
-                    onCheckedChange = {
-                        if (it) {
-                            authMode = AuthMode.ICSEE
-                            errorTitle = null
-                            errorHint = null
-                        }
-                    },
-                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Icon(Icons.Rounded.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("iCSee", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
                 FilledTonalToggleButton(
                     checked = authMode == AuthMode.NODE,
                     onCheckedChange = {
@@ -267,231 +304,352 @@ fun LoginScreen(
                             errorHint = null
                         }
                     },
-                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                    shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
                     modifier = Modifier.weight(1f),
                 ) {
                     Icon(Icons.Rounded.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
                     Text("Сервер Iris", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
+                FilledTonalToggleButton(
+                    checked = authMode == AuthMode.ICSEE,
+                    onCheckedChange = {
+                        if (it) {
+                            authMode = AuthMode.ICSEE
+                            errorTitle = null
+                            errorHint = null
+                        }
+                    },
+                    shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Rounded.Cloud, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("iCSee", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
             }
 
-            Spacer(Modifier.height(20.dp))
+            Spacer(Modifier.height(16.dp))
 
-            if (authMode == AuthMode.ICSEE) {
-                OutlinedTextField(
-                    value = login,
-                    onValueChange = {
-                        login = it
-                        errorTitle = null
-                    },
-                    label = { Text("Почта iCSee") },
-                    leadingIcon = { Icon(Icons.Rounded.MailOutline, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Email,
-                        imeAction = ImeAction.Next,
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { contentType = ContentType.EmailAddress },
-                )
-
-                Spacer(Modifier.height(12.dp))
-
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = {
-                        password = it
-                        errorTitle = null
-                    },
-                    label = { Text("Пароль") },
-                    leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
-                    trailingIcon = {
-                        IconButton(onClick = { revealPassword = !revealPassword }) {
-                            Icon(
-                                imageVector = if (revealPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (revealPassword) "Скрыть пароль" else "Показать пароль",
-                            )
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    visualTransformation = if (revealPassword) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done,
-                    ),
-                    keyboardActions = KeyboardActions(onDone = { submitIcsee() }),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics { contentType = ContentType.Password },
-                )
-
-                Spacer(Modifier.height(16.dp))
-
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    onClick = { rememberPassword = !rememberPassword },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            AnimatedContent(
+                targetState = authMode,
+                transitionSpec = { fadeIn() togetherWith fadeOut() },
+                label = "authModeForm",
+                modifier = Modifier.fillMaxWidth(),
+            ) { mode ->
+                if (mode == AuthMode.NODE) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = "Помнить пароль",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = "Хранится в Android Keystore для автопродления сессии",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        // Quick connect actions: QR scan + Clipboard paste
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            FilledTonalButton(
+                                onClick = openQrScanner,
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                            ) {
+                                Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(7.dp))
+                                Text("QR-код", maxLines = 1)
+                            }
+                            FilledTonalButton(
+                                onClick = {
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+                                    if (!applyConnectionUri(clip)) {
+                                        errorTitle = "Ссылка iris:// не найдена в буфере"
+                                        errorHint = "Скопируйте строку iris://node?... из вывода iris-node access add <имя>."
+                                    }
+                                },
+                                shapes = ButtonDefaults.shapes(),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .heightIn(min = 50.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp),
+                            ) {
+                                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(7.dp))
+                                Text("Из буфера", maxLines = 1)
+                            }
                         }
-                        Spacer(Modifier.width(12.dp))
-                        Switch(
-                            checked = rememberPassword,
-                            onCheckedChange = { rememberPassword = it },
-                        )
+
+                        // Grouped manual connection card
+                        Surface(
+                            shape = RoundedCornerShape(24.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = nodeUrl,
+                                    onValueChange = { value ->
+                                        if (!applyConnectionUri(value)) {
+                                            nodeUrl = value
+                                            errorTitle = null
+                                        }
+                                    },
+                                    label = { Text("Адрес сервера") },
+                                    placeholder = { Text("https://203.0.113.10:8443") },
+                                    leadingIcon = { Icon(Icons.Rounded.Public, contentDescription = null) },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Uri,
+                                        imeAction = ImeAction.Next,
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                OutlinedTextField(
+                                    value = nodeToken,
+                                    onValueChange = { value ->
+                                        if (!applyConnectionUri(value)) {
+                                            nodeToken = value
+                                            errorTitle = null
+                                        }
+                                    },
+                                    label = { Text("Токен доступа") },
+                                    leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
+                                    trailingIcon = {
+                                        IconButton(onClick = { revealToken = !revealToken }) {
+                                            Icon(
+                                                imageVector = if (revealToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                                contentDescription = if (revealToken) "Скрыть токен" else "Показать токен",
+                                            )
+                                        }
+                                    },
+                                    singleLine = true,
+                                    shape = RoundedCornerShape(16.dp),
+                                    visualTransformation = if (revealToken) {
+                                        VisualTransformation.None
+                                    } else {
+                                        PasswordVisualTransformation()
+                                    },
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Password,
+                                        imeAction = if (showTlsAdvanced) ImeAction.Next else ImeAction.Done,
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = { if (!showTlsAdvanced) submitNode() },
+                                    ),
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+
+                                // Collapsible TLS Pin row so default form stays clean
+                                Surface(
+                                    onClick = { showTlsAdvanced = !showTlsAdvanced },
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            imageVector = if (nodeTlsPin.isNotBlank()) {
+                                                Icons.Rounded.CheckCircle
+                                            } else {
+                                                Icons.Rounded.VerifiedUser
+                                            },
+                                            contentDescription = null,
+                                            tint = if (nodeTlsPin.isNotBlank()) {
+                                                MaterialTheme.colorScheme.primary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = if (nodeTlsPin.isNotBlank()) {
+                                                "Отпечаток TLS задан"
+                                            } else {
+                                                "Отпечаток TLS (для VPS по IP)"
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        Icon(
+                                            imageVector = if (showTlsAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp),
+                                        )
+                                    }
+                                }
+
+                                AnimatedVisibility(visible = showTlsAdvanced) {
+                                    OutlinedTextField(
+                                        value = nodeTlsPin,
+                                        onValueChange = {
+                                            nodeTlsPin = it
+                                            errorTitle = null
+                                        },
+                                        label = { Text("SPKI SHA-256 отпечаток") },
+                                        placeholder = { Text("Необязательно для домена с HTTPS") },
+                                        singleLine = true,
+                                        shape = RoundedCornerShape(16.dp),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                        keyboardActions = KeyboardActions(onDone = { submitNode() }),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    )
+                                }
+                            }
+                        }
                     }
-                }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(24.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            OutlinedTextField(
+                                value = login,
+                                onValueChange = {
+                                    login = it
+                                    errorTitle = null
+                                },
+                                label = { Text("Почта или телефон iCSee") },
+                                leadingIcon = { Icon(Icons.Rounded.MailOutline, contentDescription = null) },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Email,
+                                    imeAction = ImeAction.Next,
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { contentType = ContentType.EmailAddress },
+                            )
 
-                Spacer(Modifier.height(18.dp))
+                            OutlinedTextField(
+                                value = password,
+                                onValueChange = {
+                                    password = it
+                                    errorTitle = null
+                                },
+                                label = { Text("Пароль") },
+                                leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null) },
+                                trailingIcon = {
+                                    IconButton(onClick = { revealPassword = !revealPassword }) {
+                                        Icon(
+                                            imageVector = if (revealPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = if (revealPassword) "Скрыть пароль" else "Показать пароль",
+                                        )
+                                    }
+                                },
+                                singleLine = true,
+                                shape = RoundedCornerShape(16.dp),
+                                visualTransformation = if (revealPassword) {
+                                    VisualTransformation.None
+                                } else {
+                                    PasswordVisualTransformation()
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done,
+                                ),
+                                keyboardActions = KeyboardActions(onDone = { submitIcsee() }),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .semantics { contentType = ContentType.Password },
+                            )
 
-                Text(
-                    text = "Регион аккаунта",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                )
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
 
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(horizontal = 2.dp),
-                ) {
-                    items(regionOptions, key = { it.first }) { (id, label) ->
-                        val selected = regionId == id
-                        FilterChip(
-                            selected = selected,
-                            onClick = {
-                                regionId = id
-                                errorTitle = null
-                            },
-                            label = { Text(label) },
-                            leadingIcon = if (id == "auto") {
-                                {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Помнить пароль",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    Text(
+                                        text = "Автопродление сессии через Keystore",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Spacer(Modifier.width(12.dp))
+                                Switch(
+                                    checked = rememberPassword,
+                                    onCheckedChange = { rememberPassword = it },
+                                )
+                            }
+
+                            // Compact collapsible region picker (default is Auto)
+                            val activeRegionLabel = regionOptions.firstOrNull { it.first == regionId }?.second ?: "Авто"
+                            Surface(
+                                onClick = { showRegionPicker = !showRegionPicker },
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
                                     Icon(
                                         Icons.Rounded.AutoAwesome,
                                         contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Text(
+                                        text = "Регион: $activeRegionLabel",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Icon(
+                                        imageVector = if (showRegionPicker) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp),
                                     )
                                 }
-                            } else {
-                                null
-                            },
-                        )
+                            }
+
+                            AnimatedVisibility(visible = showRegionPicker) {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    items(regionOptions, key = { it.first }) { (id, label) ->
+                                        FilterChip(
+                                            selected = regionId == id,
+                                            onClick = {
+                                                regionId = id
+                                                showRegionPicker = false
+                                                errorTitle = null
+                                            },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                FilledTonalButton(
-                    onClick = {
-                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                        if (!applyConnectionUri(clip)) {
-                            errorTitle = "Ссылка iris:// не найдена в буфере"
-                            errorHint = "Скопируйте строку iris://node?... из вывода iris-node access add <имя>."
-                        }
-                    },
-                    shapes = ButtonDefaults.shapes(),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Вставить ссылку iris:// из буфера")
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                OutlinedTextField(
-                    value = nodeUrl,
-                    onValueChange = { value ->
-                        if (!applyConnectionUri(value)) {
-                            nodeUrl = value
-                            errorTitle = null
-                        }
-                    },
-                    label = { Text("Адрес сервера") },
-                    placeholder = { Text("https://203.0.113.10:8443") },
-                    leadingIcon = { Icon(Icons.Rounded.Public, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Next,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Spacer(Modifier.height(12.dp))
-
-                OutlinedTextField(
-                    value = nodeToken,
-                    onValueChange = { value ->
-                        if (!applyConnectionUri(value)) {
-                            nodeToken = value
-                            errorTitle = null
-                        }
-                    },
-                    label = { Text("Токен доступа") },
-                    leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null) },
-                    trailingIcon = {
-                        IconButton(onClick = { revealToken = !revealToken }) {
-                            Icon(
-                                imageVector = if (revealToken) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (revealToken) "Скрыть токен" else "Показать токен",
-                            )
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    visualTransformation = if (revealToken) {
-                        VisualTransformation.None
-                    } else {
-                        PasswordVisualTransformation()
-                    },
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Next,
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                Spacer(Modifier.height(12.dp))
-
-                OutlinedTextField(
-                    value = nodeTlsPin,
-                    onValueChange = {
-                        nodeTlsPin = it
-                        errorTitle = null
-                    },
-                    label = { Text("Отпечаток TLS (необязательно)") },
-                    placeholder = { Text("Для VPS по IP без домена") },
-                    leadingIcon = { Icon(Icons.Rounded.VerifiedUser, contentDescription = null) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { submitNode() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
 
             AnimatedVisibility(
@@ -502,7 +660,7 @@ fun LoginScreen(
                 Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 18.dp),
+                        .padding(top = 14.dp),
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.errorContainer,
                     contentColor = MaterialTheme.colorScheme.onErrorContainer,
@@ -534,7 +692,7 @@ fun LoginScreen(
                 }
             }
 
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(20.dp))
 
             val canSubmit = if (authMode == AuthMode.ICSEE) {
                 !loading && login.isNotBlank() && password.isNotBlank()
@@ -552,7 +710,7 @@ fun LoginScreen(
             ) {
                 if (loading) {
                     LoadingIndicator(
-                        modifier = Modifier.size(28.dp),
+                        modifier = Modifier.size(26.dp),
                         color = MaterialTheme.colorScheme.onPrimary,
                     )
                     Spacer(Modifier.width(10.dp))
@@ -568,21 +726,37 @@ fun LoginScreen(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
-            Text(
-                text = when {
-                    authMode == AuthMode.NODE ->
-                        "Токен и отпечаток TLS шифруются аппаратным ключом Android Keystore. Вход в аккаунт iCSee не требуется."
-                    rememberPassword ->
-                        "Токен и пароль шифруются аппаратным ключом Android Keystore и не покидают устройство."
-                    else ->
-                        "Пароль не сохраняется. Токен доступа действует 30 дней."
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
+            Spacer(Modifier.height(14.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 8.dp),
+            ) {
+                Icon(
+                    Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "Данные шифруются в Android Keystore и не покидают устройство",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
             Spacer(Modifier.height(16.dp))
         }
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onScanned = { raw ->
+                showQrScanner = false
+                if (applyConnectionUri(raw)) {
+                    submitNode()
+                }
+            },
+            onDismiss = { showQrScanner = false },
+        )
     }
 }

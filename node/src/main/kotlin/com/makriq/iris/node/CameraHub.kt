@@ -9,6 +9,7 @@ import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.ams.LoginOutcome
 import com.makriq.iris.protocol.buildClientToken
 import com.makriq.iris.protocol.node.NodeCameraDto
+import com.makriq.iris.protocol.node.NodeEventDto
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.status.AgentClient
 import com.makriq.iris.protocol.status.StatusClient
@@ -17,6 +18,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -51,6 +55,9 @@ class CameraHub(
     private val workers = ConcurrentHashMap<String, CameraWorker>()
     private var refreshJob: Job? = null
     private var hubScope: CoroutineScope? = null
+
+    private val _eventStream = MutableSharedFlow<NodeEventDto>(extraBufferCapacity = 64)
+    val eventStream: SharedFlow<NodeEventDto> = _eventStream.asSharedFlow()
 
     fun start(scope: CoroutineScope) {
         hubScope = scope
@@ -95,6 +102,42 @@ class CameraHub(
     fun worker(serial: String): CameraWorker? = workers[serial]
 
     fun cameraCount(): Int = workers.size
+
+    fun cameraName(serial: String): String =
+        workers[serial]?.device?.name
+            ?: devicesBySerial[serial]?.name
+            ?: serial
+
+    fun toEventDto(row: EventRow): NodeEventDto {
+        val dataDir = File(config.storage.dir)
+        val hasImg = row.imagePath.isNotBlank() && File(dataDir, row.imagePath).exists()
+        val matchingRec = db.findRecordingCovering(row.serial, row.epochMs)
+        val offsetSec = if (matchingRec != null) {
+            val rawSec = ((row.epochMs - matchingRec.startEpochMs) / 1_000L) - 5L
+            val maxSec = (matchingRec.durationSeconds - 2).coerceAtLeast(0).toLong()
+            rawSec.coerceIn(0L, maxSec).toInt()
+        } else {
+            0
+        }
+        return NodeEventDto(
+            id = row.id,
+            serial = row.serial,
+            timeText = row.timeText,
+            kind = row.kind,
+            rawEvent = row.rawEvent,
+            channel = row.channel,
+            hasImage = hasImg,
+            imagePath = if (hasImg) "/api/v1/events/${row.id}/image" else "",
+            epochMs = row.epochMs,
+            cameraName = cameraName(row.serial),
+            recordingId = matchingRec?.id,
+            recordingOffsetSeconds = offsetSec,
+        )
+    }
+
+    internal fun publishEvent(row: EventRow) {
+        _eventStream.tryEmit(toEventDto(row))
+    }
 
     fun sendPtz(serial: String, direction: PtzDirection, step: Int, start: Boolean): Boolean =
         workers[serial]?.sendPtz(direction, step, start) ?: false
@@ -150,7 +193,7 @@ class CameraHub(
             return false
         }
         devicesFetchedAtMs = System.currentTimeMillis()
-        val eligible = fetched.filter { config.recording.includesCamera(it.serial) }
+        val eligible = fetched.filter { config.includesCamera(it.serial) }
         log.info("Loaded {} cameras from iCSee ({} enabled in config)", fetched.size, eligible.size)
 
         val scope = hubScope ?: return true
@@ -171,6 +214,7 @@ class CameraHub(
                     httpClient = httpClient,
                     clientToken = clientToken,
                     ensureFreshDevice = { s, f -> ensureFreshDevice(s, f) },
+                    onNewEvent = { row -> publishEvent(row) },
                 )
                 workers[cam.serial] = worker
                 worker.start(scope)

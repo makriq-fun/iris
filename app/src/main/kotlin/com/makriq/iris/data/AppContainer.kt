@@ -16,7 +16,7 @@ import java.io.File
 
 class AppContainer(context: Context) {
 
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
 
     val settings = SettingsRepository(appContext)
     val secureStore = SecureStore(appContext)

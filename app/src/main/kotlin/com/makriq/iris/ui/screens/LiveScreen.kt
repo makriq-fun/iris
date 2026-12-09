@@ -39,6 +39,8 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
@@ -53,6 +55,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
@@ -135,10 +138,15 @@ fun LiveScreen(
     onQuality: (StreamQuality) -> Unit,
     onToggleAudio: () -> Unit,
     onTogglePlayPause: () -> Unit,
+    onCycleSpeed: () -> Unit,
     onSeekTo: (Long) -> Unit,
+    onPlayNextArchive: () -> Unit,
+    onClearInfoMessage: () -> Unit,
     onSaveSnapshot: suspend (Bitmap) -> Boolean,
     onSaveNodeRecording: suspend (ArchiveItem) -> Boolean,
     onSaveCurrentNodeRecording: suspend () -> Boolean,
+    onToggleArchivePin: suspend (ArchiveItem) -> Boolean,
+    onToggleCurrentPin: suspend () -> Boolean?,
     onUpdateThumbnail: (Bitmap) -> Unit,
     onPtz: (PtzDirection, Boolean) -> Unit,
     onRetry: () -> Unit,
@@ -146,6 +154,7 @@ fun LiveScreen(
     onOpenArchive: () -> Unit,
     onCloseArchive: () -> Unit,
     onSelectArchiveDay: (LocalDate) -> Unit,
+    onSetArchivePinnedOnly: (Boolean) -> Unit,
     onPlayArchive: (ArchiveItem) -> Unit,
 ) {
     val context = LocalContext.current
@@ -167,6 +176,14 @@ fun LiveScreen(
     LaunchedEffect(lensMode, isFullscreen) {
         userScale = 1f
         userOffset = Offset.Zero
+    }
+
+    LaunchedEffect(state.infoMessage) {
+        val msg = state.infoMessage
+        if (!msg.isNullOrBlank()) {
+            onClearInfoMessage()
+            snackbar.showSnackbar(msg)
+        }
     }
 
     // One-off Home thumbnail update 1.5s after first rendered live frame (no per-frame overhead).
@@ -381,6 +398,18 @@ fun LiveScreen(
                                     }
                                 }
                             }
+                            if (state.isLive && state.phase is PlayPhase.Streaming) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.56f),
+                                    modifier = Modifier.padding(end = 10.dp),
+                                ) {
+                                    Row(Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        QualityPill("HD", state.quality == StreamQuality.HD) { onQuality(StreamQuality.HD) }
+                                        QualityPill("SD", state.quality == StreamQuality.SD) { onQuality(StreamQuality.SD) }
+                                    }
+                                }
+                            }
                             if (state.phase is PlayPhase.Streaming && state.isLive) {
                                 LiveBadge()
                             }
@@ -538,8 +567,23 @@ fun LiveScreen(
                         positionMs = state.positionMs,
                         durationMs = state.durationMs,
                         isPaused = state.isMediaPaused,
+                        playbackSpeed = state.playbackSpeed,
+                        isPinned = state.isCurrentPinned,
+                        hasNextArchive = state.hasNextArchive,
                         onTogglePlayPause = onTogglePlayPause,
+                        onCycleSpeed = onCycleSpeed,
                         onSeekTo = onSeekTo,
+                        onPlayNext = onPlayNextArchive,
+                        onTogglePin = {
+                            scope.launch {
+                                val confirmed = onToggleCurrentPin()
+                                if (confirmed != null) {
+                                    snackbar.showSnackbar(
+                                        if (confirmed) "Запись закреплена (защищена от удаления)" else "Запись откреплена",
+                                    )
+                                }
+                            }
+                        },
                         onDownload = {
                             scope.launch {
                                 val ok = onSaveCurrentNodeRecording()
@@ -592,7 +636,18 @@ fun LiveScreen(
         ArchiveBottomSheet(
             state = archiveState,
             onSelectDay = onSelectArchiveDay,
+            onSetPinnedOnly = onSetArchivePinnedOnly,
             onPlay = onPlayArchive,
+            onTogglePin = { item ->
+                scope.launch {
+                    val ok = onToggleArchivePin(item)
+                    if (ok) {
+                        snackbar.showSnackbar(
+                            if (!item.pinned) "Запись закреплена" else "Запись откреплена",
+                        )
+                    }
+                }
+            },
             onDownload = { item ->
                 scope.launch {
                     val ok = onSaveNodeRecording(item)
@@ -701,7 +756,7 @@ private fun VideoViewportContainer(
                     }
                 }
 
-                if (state.isLive && !isNodeMode) {
+                if (state.isLive) {
                     Surface(
                         shape = CircleShape,
                         color = Color.Black.copy(alpha = 0.56f),
@@ -996,14 +1051,25 @@ private fun NodeSeekBar(
     positionMs: Long,
     durationMs: Long,
     isPaused: Boolean,
+    playbackSpeed: Float,
+    isPinned: Boolean,
+    hasNextArchive: Boolean,
     onTogglePlayPause: () -> Unit,
+    onCycleSpeed: () -> Unit,
     onSeekTo: (Long) -> Unit,
+    onPlayNext: () -> Unit,
+    onTogglePin: () -> Unit,
     onDownload: () -> Unit,
 ) {
     val safeDuration = durationMs.coerceAtLeast(1L)
     var draggingValue by remember { mutableStateOf<Float?>(null) }
     val sliderFraction = draggingValue ?: (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
     val shownPosMs = draggingValue?.let { (it * safeDuration).toLong() } ?: positionMs
+    val speedLabel = when {
+        playbackSpeed >= 3.5f -> "4×"
+        playbackSpeed >= 1.5f -> "2×"
+        else -> "1×"
+    }
 
     Surface(
         shape = RoundedCornerShape(22.dp),
@@ -1012,46 +1078,87 @@ private fun NodeSeekBar(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
-            IconButton(onClick = onTogglePlayPause) {
-                Icon(
-                    imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
-                    contentDescription = if (isPaused) "Воспроизвести" else "Пауза",
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = formatPlaybackMs(shownPosMs),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Slider(
+                    value = sliderFraction,
+                    onValueChange = { draggingValue = it },
+                    onValueChangeFinished = {
+                        val target = draggingValue?.let { (it * safeDuration).toLong() }
+                        draggingValue = null
+                        if (target != null) onSeekTo(target)
+                    },
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(horizontal = 8.dp),
+                )
+                Text(
+                    text = formatPlaybackMs(safeDuration),
+                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Text(
-                text = formatPlaybackMs(shownPosMs),
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Slider(
-                value = sliderFraction,
-                onValueChange = { draggingValue = it },
-                onValueChangeFinished = {
-                    val target = draggingValue?.let { (it * safeDuration).toLong() }
-                    draggingValue = null
-                    if (target != null) onSeekTo(target)
-                },
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp),
-            )
-            Text(
-                text = formatPlaybackMs(safeDuration),
-                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            IconButton(onClick = onDownload) {
-                Icon(
-                    imageVector = Icons.Rounded.Download,
-                    contentDescription = "Сохранить видео",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onTogglePlayPause) {
+                    Icon(
+                        imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                        contentDescription = if (isPaused) "Воспроизвести" else "Пауза",
+                    )
+                }
+                if (hasNextArchive) {
+                    IconButton(onClick = onPlayNext) {
+                        Icon(
+                            imageVector = Icons.Rounded.SkipNext,
+                            contentDescription = "Следующая запись",
+                        )
+                    }
+                }
+                FilledTonalButton(
+                    onClick = onCycleSpeed,
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                    modifier = Modifier.height(32.dp),
+                ) {
+                    Text(
+                        text = speedLabel,
+                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                IconButton(onClick = onTogglePin) {
+                    Icon(
+                        imageVector = if (isPinned) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
+                        contentDescription = if (isPinned) "Открепить" else "Закрепить",
+                        tint = if (isPinned) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+                IconButton(onClick = onDownload) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "Сохранить видео",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         }
     }

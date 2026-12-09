@@ -23,8 +23,8 @@ android {
         applicationId = "com.makriq.iris"
         minSdk = 26
         targetSdk = 37
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 4
-        versionName = (project.findProperty("versionName") as String?) ?: "1.2.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 5
+        versionName = (project.findProperty("versionName") as String?) ?: "1.3.0"
     }
 
     signingConfigs {
@@ -106,6 +106,7 @@ dependencies {
 
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.datasource.okhttp)
+    implementation(libs.zxing.core)
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

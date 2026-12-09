@@ -102,7 +102,11 @@ import kotlin.math.roundToInt
 private data object MainTabsDest
 
 @Serializable
-private data class LiveDest(val serial: String)
+private data class LiveDest(
+    val serial: String,
+    val recordingId: String? = null,
+    val seekMs: Long = 0L,
+)
 
 private data class TopTab(
     val label: String,
@@ -114,6 +118,10 @@ private data class TopTab(
 fun IrisApp(
     container: AppContainer,
     versionName: String,
+    incomingNodeUri: String? = null,
+    onConsumeIncomingNodeUri: () -> Unit = {},
+    incomingCameraLaunch: PendingCameraLaunch? = null,
+    onConsumeIncomingCameraLaunch: () -> Unit = {},
 ) {
     val appVm: AppViewModel = viewModel(factory = AppViewModel.factory(container))
     val account by appVm.account.collectAsStateWithLifecycle()
@@ -121,6 +129,25 @@ fun IrisApp(
     val dynamicColor by appVm.dynamicColor.collectAsStateWithLifecycle()
     val notice by appVm.notice.collectAsStateWithLifecycle()
     val regionId by appVm.regionId.collectAsStateWithLifecycle()
+    val pendingNodeUri by appVm.pendingNodeUri.collectAsStateWithLifecycle()
+
+    LaunchedEffect(incomingNodeUri) {
+        if (!incomingNodeUri.isNullOrBlank()) {
+            appVm.onDeepLinkUri(incomingNodeUri)
+            onConsumeIncomingNodeUri()
+        }
+    }
+
+    LaunchedEffect(incomingCameraLaunch) {
+        if (incomingCameraLaunch != null) {
+            appVm.onCameraNotificationLaunch(
+                incomingCameraLaunch.serial,
+                incomingCameraLaunch.recordingId,
+                incomingCameraLaunch.seekMs,
+            )
+            onConsumeIncomingCameraLaunch()
+        }
+    }
 
     IrisTheme(themeMode = theme, dynamicColor = dynamicColor) {
         when (val state = account) {
@@ -139,6 +166,8 @@ fun IrisApp(
                 LoginScreen(
                     initialRegionId = regionId,
                     notice = notice,
+                    pendingNodeUri = pendingNodeUri,
+                    onConsumePendingNodeUri = appVm::consumePendingNodeUri,
                     onSignIn = { login, password, region, remember ->
                         appVm.signIn(login, password, region, remember)
                     },
@@ -196,6 +225,21 @@ private fun SignedInShell(
     val currentDest = backStack?.destination
     val eventsVm: EventsViewModel = viewModel(factory = EventsViewModel.factory(container))
     val scope = rememberCoroutineScope()
+    val pendingCameraLaunch by appVm.pendingCameraLaunch.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pendingCameraLaunch, devices) {
+        val target = pendingCameraLaunch ?: return@LaunchedEffect
+        if (devices.any { it.serial == target.serial }) {
+            appVm.consumePendingCameraLaunch()
+            navController.navigate(
+                LiveDest(
+                    serial = target.serial,
+                    recordingId = target.recordingId,
+                    seekMs = target.seekMs,
+                ),
+            )
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -261,6 +305,9 @@ private fun SignedInShell(
                 val theme by appVm.theme.collectAsStateWithLifecycle()
                 val dynamicColor by appVm.dynamicColor.collectAsStateWithLifecycle()
                 val quality by appVm.quality.collectAsStateWithLifecycle()
+                val notificationsEnabled by appVm.notificationsEnabled.collectAsStateWithLifecycle()
+                val notificationsInstant by appVm.notificationsInstant.collectAsStateWithLifecycle()
+                val notificationKinds by appVm.notificationKinds.collectAsStateWithLifecycle()
                 val updateState by appVm.updateState.collectAsStateWithLifecycle()
                 val hasGitHubToken by appVm.hasGitHubToken.collectAsStateWithLifecycle()
                 val cameraOrder by appVm.cameraOrder.collectAsStateWithLifecycle()
@@ -313,6 +360,15 @@ private fun SignedInShell(
                             onSelectFilter = eventsVm::selectFilter,
                             onRefresh = eventsVm::refresh,
                             onSaveBitmap = eventsVm::saveEventBitmap,
+                            onOpenEventVideo = { serial, recordingId, seekMs ->
+                                navController.navigate(
+                                    LiveDest(
+                                        serial = serial,
+                                        recordingId = recordingId,
+                                        seekMs = seekMs,
+                                    ),
+                                )
+                            },
                             bottomBarPadding = floatingBarClearance,
                         )
 
@@ -324,12 +380,18 @@ private fun SignedInShell(
                             theme = theme,
                             dynamicColor = dynamicColor,
                             quality = quality,
+                            notificationsEnabled = notificationsEnabled,
+                            notificationsInstant = notificationsInstant,
+                            notificationKinds = notificationKinds,
                             version = versionName,
                             updateState = updateState,
                             hasGitHubToken = hasGitHubToken,
                             onTheme = appVm::setTheme,
                             onDynamicColor = appVm::setDynamicColor,
                             onQuality = appVm::setQuality,
+                            onNotificationsEnabled = appVm::setNotificationsEnabled,
+                            onNotificationsInstant = appVm::setNotificationsInstant,
+                            onToggleNotificationKind = appVm::toggleNotificationKind,
                             onCheckUpdates = appVm::checkForUpdates,
                             onDownloadUpdate = appVm::downloadUpdate,
                             onInstallUpdate = appVm::installDownloadedUpdate,
@@ -347,7 +409,13 @@ private fun SignedInShell(
                 val context = LocalContext.current
                 val liveVm: LiveViewModel = viewModel(
                     viewModelStoreOwner = entry,
-                    factory = LiveViewModel.factory(context, container, dest.serial),
+                    factory = LiveViewModel.factory(
+                        context = context,
+                        container = container,
+                        serial = dest.serial,
+                        initialRecordingId = dest.recordingId,
+                        initialSeekMs = dest.seekMs,
+                    ),
                 )
                 val device = liveVm.device
                 if (device == null) {
@@ -381,10 +449,15 @@ private fun SignedInShell(
                     onQuality = liveVm::setQuality,
                     onToggleAudio = liveVm::toggleAudio,
                     onTogglePlayPause = liveVm::togglePlayPause,
+                    onCycleSpeed = liveVm::cyclePlaybackSpeed,
                     onSeekTo = liveVm::seekTo,
+                    onPlayNextArchive = { liveVm.playNextArchive() },
+                    onClearInfoMessage = liveVm::clearInfoMessage,
                     onSaveSnapshot = liveVm::saveSnapshot,
                     onSaveNodeRecording = liveVm::saveNodeRecording,
                     onSaveCurrentNodeRecording = liveVm::saveCurrentNodeRecording,
+                    onToggleArchivePin = liveVm::togglePinRecording,
+                    onToggleCurrentPin = liveVm::toggleCurrentRecordingPinned,
                     onUpdateThumbnail = liveVm::updatePreviewThumbnail,
                     onPtz = liveVm::ptz,
                     onRetry = liveVm::retry,
@@ -392,6 +465,7 @@ private fun SignedInShell(
                     onOpenArchive = liveVm::openArchive,
                     onCloseArchive = liveVm::closeArchive,
                     onSelectArchiveDay = liveVm::selectArchiveDay,
+                    onSetArchivePinnedOnly = liveVm::setPinnedOnly,
                     onPlayArchive = liveVm::playArchive,
                 )
             }

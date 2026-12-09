@@ -7,9 +7,11 @@ import com.makriq.iris.protocol.alarm.AlarmEvent
 import com.makriq.iris.protocol.alarm.EventKind
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.ams.ServiceCode
+import com.makriq.iris.protocol.buildClientToken
 import com.makriq.iris.protocol.media.HevcNal
 import com.makriq.iris.protocol.node.NodeCameraDto
 import com.makriq.iris.protocol.node.NodeLiveFrame
+import com.makriq.iris.protocol.node.NodeLiveMeta
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.rps.StreamQuality
 import com.makriq.iris.protocol.status.AgentClient
@@ -23,6 +25,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.slf4j.LoggerFactory
@@ -37,6 +40,7 @@ import java.util.concurrent.atomic.AtomicLong
 
 class LiveSubscriber(
     val tokenName: String,
+    @Volatile var requestedQuality: StreamQuality? = null,
 ) {
     val frames = Channel<ByteArray>(capacity = 128, onBufferOverflow = BufferOverflow.DROP_OLDEST)
     fun offer(frame: ByteArray) {
@@ -66,19 +70,26 @@ class CameraWorker(
     private val httpClient: OkHttpClient,
     private val clientToken: String,
     private val ensureFreshDevice: suspend (serial: String, force: Boolean) -> CameraDevice?,
+    private val onNewEvent: (EventRow) -> Unit = {},
 ) {
     private val log = LoggerFactory.getLogger("CameraWorker[${device.serial.takeLast(6)}]")
     private val dataDir = File(config.storage.dir)
-    private val mode: RecordingMode = config.recording.effectiveMode(device.serial)
-    private val quality: StreamQuality = config.recording.effectiveQuality(device.serial)
-    private val keepStreamAlive: Boolean = config.recording.effectiveKeepStreamAlive(device.serial)
+    private val zone: ZoneId = config.resolvedZoneId()
+    private val mode: RecordingMode = config.effectiveMode(device.serial)
+    private val quality: StreamQuality = config.effectiveQuality(device.serial)
+    private val keepStreamAlive: Boolean = config.effectiveKeepStreamAlive(device.serial)
 
     private val ringBuffer = GopRingBuffer(
         maxDurationMs = (config.recording.motion.preBufferSeconds.coerceIn(3, 60) * 1000L),
     )
+    private val auxRingBuffer = GopRingBuffer(
+        maxDurationMs = 4_000L,
+        maxBytes = 8L * 1024 * 1024,
+    )
     private val subscribers = CopyOnWriteArrayList<LiveSubscriber>()
 
     private val online = AtomicBoolean(false)
+    private val auxOnline = AtomicBoolean(false)
     private val recordingActive = AtomicBoolean(false)
     private val lastFrameEpochMs = AtomicLong(0L)
     private val lastPreviewEpochMs = AtomicLong(0L)
@@ -98,6 +109,21 @@ class CameraWorker(
 
     @Volatile
     private var activeConnection: CameraConnection? = null
+
+    // On-demand independent Live stream when a viewer requests a different quality than recording.
+    private val auxLock = Any()
+    private val auxClientToken = buildClientToken("l_")
+
+    @Volatile
+    private var auxStreamQuality: StreamQuality? = null
+
+    @Volatile
+    private var auxConnection: CameraConnection? = null
+
+    @Volatile
+    private var auxFailedUntilMs: Long = 0L
+
+    private var auxJob: Job? = null
 
     // Signal channel used to wake Option B (connect-on-alarm / on-demand live) immediately.
     private val wakeSignal = Channel<Unit>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
@@ -120,7 +146,7 @@ class CameraWorker(
             keepStreamAlive,
         )
         streamJob = scope.launch(Dispatchers.IO) { runStreamSupervisor() }
-        if (config.recording.syncEvents ||
+        if (config.recording.effectiveSyncEvents ||
             mode == RecordingMode.MOTION ||
             mode == RecordingMode.SD_CONTINUOUS_HD_MOTION
         ) {
@@ -135,6 +161,7 @@ class CameraWorker(
         streamJob?.cancel()
         alarmJob?.cancel()
         sdSyncJob?.cancel()
+        stopAuxStream()
         runCatching { activeConnection?.close() }
         subscribers.forEach { it.close() }
         subscribers.clear()
@@ -158,23 +185,218 @@ class CameraWorker(
         )
     }
 
-    fun subscribeLive(tokenName: String): LiveSubscriber {
-        val sub = LiveSubscriber(tokenName)
-        // Replay latest GOP immediately if stream is already warm.
-        for (chunk in ringBuffer.snapshotLatestGop()) {
-            when (chunk) {
-                is GopRingBuffer.MediaChunk.Video -> sub.offer(NodeLiveFrame.encode(NodeLiveFrame.TYPE_VIDEO, chunk.bytes))
-                is GopRingBuffer.MediaChunk.Audio -> sub.offer(NodeLiveFrame.encode(NodeLiveFrame.TYPE_AUDIO, chunk.bytes))
-            }
-        }
+    fun subscribeLive(
+        tokenName: String,
+        requestedQuality: StreamQuality? = null,
+    ): LiveSubscriber {
+        val sub = LiveSubscriber(tokenName, requestedQuality)
         subscribers += sub
+        deliverInitialGopAndMeta(sub)
+        reconcileStreams()
         wakeSignal.trySend(Unit)
         return sub
+    }
+
+    fun updateSubscriberQuality(subscriber: LiveSubscriber, requestedQuality: StreamQuality) {
+        subscriber.requestedQuality = requestedQuality
+        deliverInitialGopAndMeta(subscriber)
+        reconcileStreams()
+        wakeSignal.trySend(Unit)
     }
 
     fun unsubscribeLive(subscriber: LiveSubscriber) {
         subscribers.remove(subscriber)
         subscriber.close()
+        reconcileStreams()
+    }
+
+    private fun deliverInitialGopAndMeta(sub: LiveSubscriber, nowMs: Long = System.currentTimeMillis()) {
+        val primaryQ = desiredStreamQuality(nowMs)
+        val wantedQ = sub.requestedQuality
+        val usePrimary = wantedQ == null || wantedQ == primaryQ || !isAuxAllowed(nowMs)
+        if (usePrimary) {
+            val effectiveQ = if (online.get()) activeStreamQuality else primaryQ
+            sub.offer(buildMetaPacket(effectiveQ, nowMs))
+            if (online.get() && effectiveQ == primaryQ) {
+                replayGop(sub, ringBuffer)
+            }
+        } else {
+            sub.offer(buildMetaPacket(wantedQ, nowMs))
+            if (auxOnline.get() && auxStreamQuality == wantedQ) {
+                replayGop(sub, auxRingBuffer)
+            }
+        }
+    }
+
+    private fun replayGop(sub: LiveSubscriber, buffer: GopRingBuffer) {
+        for (chunk in buffer.snapshotLatestGop()) {
+            when (chunk) {
+                is GopRingBuffer.MediaChunk.Video -> sub.offer(NodeLiveFrame.encode(NodeLiveFrame.TYPE_VIDEO, chunk.bytes))
+                is GopRingBuffer.MediaChunk.Audio -> sub.offer(NodeLiveFrame.encode(NodeLiveFrame.TYPE_AUDIO, chunk.bytes))
+            }
+        }
+    }
+
+    private fun reconcileStreams(nowMs: Long = System.currentTimeMillis()) {
+        triggerQualitySwitchIfNeeded(nowMs)
+        val wantedAux = desiredAuxQuality(nowMs)
+        synchronized(auxLock) {
+            if (wantedAux == null) {
+                stopAuxStreamLocked()
+            } else if (auxJob?.isActive != true || auxStreamQuality != wantedAux) {
+                stopAuxStreamLocked()
+                val scope = parentScope ?: return
+                auxStreamQuality = wantedAux
+                auxJob = scope.launch(Dispatchers.IO) { runAuxLiveStream(wantedAux) }
+            }
+        }
+    }
+
+    private fun stopAuxStream() = synchronized(auxLock) {
+        stopAuxStreamLocked()
+    }
+
+    private fun stopAuxStreamLocked() {
+        auxJob?.cancel()
+        auxJob = null
+        runCatching { auxConnection?.close() }
+        auxConnection = null
+        auxStreamQuality = null
+        auxOnline.set(false)
+        auxRingBuffer.clear()
+    }
+
+    private suspend fun runAuxLiveStream(targetQuality: StreamQuality) {
+        log.info("Opening independent Live stream ({}) alongside primary ({})", targetQuality, activeStreamQuality)
+        val fresh = ensureFreshDevice(device.serial, false)
+        if (fresh != null) device = fresh
+        if (device.code(ServiceCode.RPS).isNullOrBlank()) {
+            markAuxFailed()
+            return
+        }
+
+        val conn = CameraConnection(
+            device = device,
+            status = statusClient,
+            agent = agentClient,
+            clientToken = auxClientToken,
+        )
+        synchronized(auxLock) { auxConnection = conn }
+        var gotFirstFrame = false
+        try {
+            val reason = conn.runLive(
+                quality = targetQuality,
+                onVideoUnit = { unit -> handleAuxVideoUnit(targetQuality, unit) },
+                onAudioFrame = { alaw -> handleAuxAudioFrame(targetQuality, alaw) },
+                onFirstFrame = {
+                    gotFirstFrame = true
+                    auxOnline.set(true)
+                    broadcastMetaForQuality(targetQuality, isAux = true)
+                    log.info("Independent Live stream connected ({})", targetQuality)
+                },
+            )
+            if (!gotFirstFrame && reason != StreamEndReason.CANCELLED) {
+                markAuxFailed()
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (err: Throwable) {
+            log.warn("Independent Live stream ({}) unavailable ({}), falling back to shared stream", targetQuality, err.message)
+            markAuxFailed()
+        } finally {
+            conn.close()
+            synchronized(auxLock) {
+                if (auxConnection === conn) {
+                    auxConnection = null
+                    auxStreamQuality = null
+                }
+            }
+            auxOnline.set(false)
+            auxRingBuffer.clear()
+        }
+    }
+
+    internal fun markAuxFailed(nowMs: Long = System.currentTimeMillis()) {
+        auxFailedUntilMs = nowMs + AUX_FALLBACK_COOLDOWN_MS
+        // Hand waiting aux subscribers back to primary stream immediately.
+        val primaryQ = desiredStreamQuality(nowMs)
+        val willUpgrade = online.get() && primaryQ != activeStreamQuality
+        for (sub in subscribers) {
+            if (sub.requestedQuality != null && sub.requestedQuality != activeStreamQuality) {
+                sub.offer(buildMetaPacket(if (willUpgrade) primaryQ else activeStreamQuality, nowMs))
+                if (online.get() && !willUpgrade) {
+                    replayGop(sub, ringBuffer)
+                }
+            }
+        }
+        triggerQualitySwitchIfNeeded(nowMs)
+        wakeSignal.trySend(Unit)
+    }
+
+    private fun handleAuxVideoUnit(targetQuality: StreamQuality, annexB: ByteArray) {
+        val now = System.currentTimeMillis()
+        auxRingBuffer.pushVideo(annexB, now)
+        if (subscribers.isEmpty()) return
+        val packet = NodeLiveFrame.encode(NodeLiveFrame.TYPE_VIDEO, annexB)
+        for (sub in subscribers) {
+            if (sub.requestedQuality == targetQuality) {
+                sub.offer(packet)
+            }
+        }
+    }
+
+    private fun handleAuxAudioFrame(targetQuality: StreamQuality, alaw: ByteArray) {
+        val now = System.currentTimeMillis()
+        auxRingBuffer.pushAudio(alaw, now)
+        if (subscribers.isEmpty()) return
+        val packet = NodeLiveFrame.encode(NodeLiveFrame.TYPE_AUDIO, alaw)
+        for (sub in subscribers) {
+            if (sub.requestedQuality == targetQuality) {
+                sub.offer(packet)
+            }
+        }
+    }
+
+    private fun shouldReceivePrimary(sub: LiveSubscriber, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val req = sub.requestedQuality ?: return true
+        if (req == activeStreamQuality) return true
+        return !isAuxAllowed(nowMs)
+    }
+
+    private fun triggerQualitySwitchIfNeeded(nowMs: Long = System.currentTimeMillis()) {
+        val conn = activeConnection ?: return
+        val wanted = desiredStreamQuality(nowMs)
+        if (wanted != activeStreamQuality) {
+            log.info("Primary stream quality switch {} -> {}", activeStreamQuality, wanted)
+            qualitySwitchRequested.set(true)
+            runCatching { conn.close() }
+        }
+    }
+
+    private fun buildMetaPacket(effectiveQuality: StreamQuality, nowMs: Long = System.currentTimeMillis()): ByteArray {
+        val meta = NodeLiveMeta(
+            quality = effectiveQuality.name,
+            recordingMode = mode.name.lowercase(),
+            qualityLocked = isQualityLockedToHd(nowMs),
+        )
+        return NodeLiveFrame.encode(
+            NodeLiveFrame.TYPE_META,
+            META_JSON.encodeToString(NodeLiveMeta.serializer(), meta).toByteArray(Charsets.UTF_8),
+        )
+    }
+
+    private fun broadcastMetaForQuality(effectiveQuality: StreamQuality, isAux: Boolean) {
+        if (subscribers.isEmpty()) return
+        val now = System.currentTimeMillis()
+        val packet = buildMetaPacket(effectiveQuality, now)
+        for (sub in subscribers) {
+            val matches = if (isAux) {
+                sub.requestedQuality == effectiveQuality
+            } else {
+                shouldReceivePrimary(sub, now)
+            }
+            if (matches) sub.offer(packet)
+        }
     }
 
     fun disconnectTokenSubscribers(tokenName: String) {
@@ -183,10 +405,11 @@ class CameraWorker(
             subscribers.remove(sub)
             sub.close()
         }
+        reconcileStreams()
     }
 
     fun sendPtz(direction: PtzDirection, step: Int, start: Boolean): Boolean {
-        val conn = activeConnection ?: return false
+        val conn = activeConnection ?: auxConnection ?: return false
         return runCatching {
             conn.ptz(direction, step, start)
             true
@@ -248,10 +471,47 @@ class CameraWorker(
         }
     }
 
-    internal fun desiredStreamQuality(nowMs: Long = System.currentTimeMillis()): StreamQuality {
-        if (mode != RecordingMode.SD_CONTINUOUS_HD_MOTION) return quality
+    private fun recordingRequiredQuality(nowMs: Long = System.currentTimeMillis()): StreamQuality? {
         val inMotion = synchronized(clipLock) { nowMs < motionDeadlineMs }
-        return if (inMotion) StreamQuality.HD else StreamQuality.SD
+        return when (mode) {
+            RecordingMode.SD_CONTINUOUS_HD_MOTION -> if (inMotion) StreamQuality.HD else StreamQuality.SD
+            RecordingMode.CONTINUOUS -> quality
+            RecordingMode.MOTION -> if (keepStreamAlive || inMotion) quality else null
+            RecordingMode.SD_SYNC, RecordingMode.OFF -> null
+        }
+    }
+
+    internal fun isAuxAllowed(nowMs: Long = System.currentTimeMillis()): Boolean =
+        nowMs >= auxFailedUntilMs
+
+    /** Locked to HD only when camera refused a second stream and recording currently requires HD. */
+    internal fun isQualityLockedToHd(nowMs: Long = System.currentTimeMillis()): Boolean =
+        !isAuxAllowed(nowMs) && recordingRequiredQuality(nowMs) == StreamQuality.HD
+
+    /**
+     * Desired quality for the primary (recording) stream.
+     * When independent Live streaming is available, recording stays untouched at its own quality;
+     * if the camera rejects a second connection, falls back cleanly to upgrading the shared stream.
+     */
+    internal fun desiredStreamQuality(nowMs: Long = System.currentTimeMillis()): StreamQuality {
+        val recQuality = recordingRequiredQuality(nowMs)
+        val subRequests = subscribers.mapNotNull { it.requestedQuality }
+        if (recQuality != null) {
+            if (isAuxAllowed(nowMs)) return recQuality
+            if (subRequests.any { it == StreamQuality.HD }) return StreamQuality.HD
+            return recQuality
+        }
+        // Recording is idle/off: primary stream itself serves the requested Live quality directly.
+        if (subRequests.any { it == StreamQuality.HD }) return StreamQuality.HD
+        if (subRequests.any { it == StreamQuality.SD }) return StreamQuality.SD
+        return quality
+    }
+
+    /** Returns the quality needed on the independent auxiliary Live stream, or null if primary covers everyone. */
+    internal fun desiredAuxQuality(nowMs: Long = System.currentTimeMillis()): StreamQuality? {
+        if (!isAuxAllowed(nowMs)) return null
+        val primaryQ = desiredStreamQuality(nowMs)
+        return subscribers.mapNotNull { it.requestedQuality }.firstOrNull { it != primaryQ }
     }
 
     private fun needsLiveStreamNow(nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -309,14 +569,12 @@ class CameraWorker(
                             finalizeActiveClipLocked()
                         }
                     }
-                    if (mode == RecordingMode.SD_CONTINUOUS_HD_MOTION) {
+                    if (desiredStreamQuality(now) != sessionQuality) {
                         val wanted = desiredStreamQuality(now)
-                        if (wanted != sessionQuality) {
-                            log.info("Transitioning stream quality {} -> {}", sessionQuality, wanted)
-                            qualitySwitchRequested.set(true)
-                            conn.close()
-                            break
-                        }
+                        log.info("Transitioning stream quality {} -> {}", sessionQuality, wanted)
+                        qualitySwitchRequested.set(true)
+                        conn.close()
+                        break
                     }
                     if (!needsLiveStreamNow(now)) {
                         log.info("No active motion or live viewers; closing on-demand stream")
@@ -336,6 +594,8 @@ class CameraWorker(
                         online.set(true)
                         backoffMs = 2_000L
                         forceRefresh = false
+                        broadcastMetaForQuality(sessionQuality, isAux = false)
+                        reconcileStreams()
                         log.info("Live stream connected ({})", sessionQuality)
                     },
                 )
@@ -386,11 +646,13 @@ class CameraWorker(
         }
         val isKey = ringBuffer.pushVideo(annexB, now)
 
-        // Fan out to Live WebSocket subscribers immediately.
+        // Fan out to Live WebSocket subscribers served by the primary stream.
         if (subscribers.isNotEmpty()) {
             val packet = NodeLiveFrame.encode(NodeLiveFrame.TYPE_VIDEO, annexB)
             for (sub in subscribers) {
-                sub.offer(packet)
+                if (shouldReceivePrimary(sub, now)) {
+                    sub.offer(packet)
+                }
             }
         }
 
@@ -483,7 +745,9 @@ class CameraWorker(
         if (subscribers.isNotEmpty()) {
             val packet = NodeLiveFrame.encode(NodeLiveFrame.TYPE_AUDIO, alaw)
             for (sub in subscribers) {
-                sub.offer(packet)
+                if (shouldReceivePrimary(sub, now)) {
+                    sub.offer(packet)
+                }
             }
         }
         synchronized(clipLock) {
@@ -503,7 +767,7 @@ class CameraWorker(
         recordingActive.set(false)
         // Finalize asynchronously on IO so the live stream reader is never stalled by ffmpeg.
         parentScope?.launch(Dispatchers.IO) {
-            val targetRelPath = buildRecordingRelativePath(device.serial, clip.startEpochMs, clip.id)
+            val targetRelPath = buildRecordingRelativePath(device.serial, clip.startEpochMs, clip.id, zone)
             val targetFile = File(dataDir, targetRelPath)
             val finalized = clip.finalizeToMp4(targetFile)
             if (finalized != null) {
@@ -511,8 +775,8 @@ class CameraWorker(
                     RecordingRow(
                         id = finalized.id,
                         serial = device.serial,
-                        startTime = formatDateTime(finalized.startEpochMs),
-                        endTime = formatDateTime(finalized.endEpochMs),
+                        startTime = formatDateTime(finalized.startEpochMs, zone),
+                        endTime = formatDateTime(finalized.endEpochMs, zone),
                         startEpochMs = finalized.startEpochMs,
                         durationSeconds = finalized.durationSeconds,
                         sizeBytes = finalized.sizeBytes,
@@ -534,7 +798,7 @@ class CameraWorker(
     }
 
     private suspend fun runAlarmPoller() {
-        val pollMs = config.recording.eventPollIntervalSeconds.coerceIn(3, 60) * 1000L
+        val pollMs = config.recording.effectiveEventPollIntervalSeconds.coerceIn(3, 60) * 1000L
         var initialSyncDone = false
         while (parentScope?.isActive != false) {
             try {
@@ -542,7 +806,7 @@ class CameraWorker(
                 if (fresh != null) device = fresh
                 val pms = device.code(ServiceCode.PMS)
                 if (!pms.isNullOrBlank()) {
-                    val now = LocalDateTime.now()
+                    val now = LocalDateTime.now(zone)
                     val from = if (!initialSyncDone) now.minusHours(24) else now.minusMinutes(10)
                     val events = alarmClient.query(
                         serial = device.serial,
@@ -554,9 +818,12 @@ class CameraWorker(
                     )
                     var newestMatchingKind: EventKind? = null
                     for (ev in events) {
-                        val isNew = persistEvent(ev)
-                        if (isNew && initialSyncDone && config.recording.motion.matches(ev.kind)) {
-                            newestMatchingKind = ev.kind
+                        val savedRow = persistEvent(ev)
+                        if (savedRow != null && initialSyncDone) {
+                            runCatching { onNewEvent(savedRow) }
+                            if (config.recording.motion.matches(ev.kind)) {
+                                newestMatchingKind = ev.kind
+                            }
                         }
                     }
                     if (newestMatchingKind != null) {
@@ -573,12 +840,12 @@ class CameraWorker(
         }
     }
 
-    private fun persistEvent(ev: AlarmEvent): Boolean {
-        val epochMs = ev.time?.atZone(ZoneId.systemDefault())?.toInstant()?.toEpochMilli()
+    private fun persistEvent(ev: AlarmEvent): EventRow? {
+        val epochMs = ev.time?.atZone(zone)?.toInstant()?.toEpochMilli()
             ?: System.currentTimeMillis()
         val stableId = "${sanitize(device.serial)}_${NodeDatabase.sha256Hex(ev.id).take(16)}"
         val existing = db.getEvent(stableId)
-        if (existing != null) return false
+        if (existing != null) return null
 
         var relImagePath = ""
         if (ev.imageUrl.isNotBlank()) {
@@ -589,18 +856,17 @@ class CameraWorker(
             }
         }
 
-        return db.upsertEvent(
-            EventRow(
-                id = stableId,
-                serial = device.serial,
-                timeText = ev.timeText,
-                epochMs = epochMs,
-                kind = ev.kind.name,
-                rawEvent = ev.rawEvent,
-                channel = ev.channel,
-                imagePath = relImagePath,
-            ),
+        val row = EventRow(
+            id = stableId,
+            serial = device.serial,
+            timeText = ev.timeText,
+            epochMs = epochMs,
+            kind = ev.kind.name,
+            rawEvent = ev.rawEvent,
+            channel = ev.channel,
+            imagePath = relImagePath,
         )
+        return if (db.upsertEvent(row)) row else null
     }
 
     private fun downloadSnapshot(url: String, target: File): Boolean {
@@ -664,7 +930,7 @@ class CameraWorker(
             }
             val startEpoch = runCatching {
                 LocalDateTime.parse(entry.startTime, AlarmClient.TIME_FORMAT)
-                    .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli()
+                    .atZone(zone).toInstant().toEpochMilli()
             }.getOrDefault(System.currentTimeMillis())
 
             val writer = muxer.ClipWriter(startEpochMs = startEpoch)
@@ -687,7 +953,7 @@ class CameraWorker(
                 recordingActive.set(false)
             }
 
-            val relPath = buildRecordingRelativePath(device.serial, startEpoch, writer.id)
+            val relPath = buildRecordingRelativePath(device.serial, startEpoch, writer.id, zone)
             val finalized = writer.finalizeToMp4(File(dataDir, relPath))
             if (finalized != null) {
                 val trigger = if (entry.isMotion) "motion" else "sd_sync"
@@ -696,7 +962,7 @@ class CameraWorker(
                         id = finalized.id,
                         serial = device.serial,
                         startTime = entry.startTime,
-                        endTime = entry.endTime.ifBlank { formatDateTime(finalized.endEpochMs) },
+                        endTime = entry.endTime.ifBlank { formatDateTime(finalized.endEpochMs, zone) },
                         startEpochMs = startEpoch,
                         durationSeconds = if (entry.durationSeconds > 0) entry.durationSeconds else finalized.durationSeconds,
                         sizeBytes = finalized.sizeBytes,
@@ -713,16 +979,18 @@ class CameraWorker(
 
     private companion object {
         const val PREVIEW_INTERVAL_MS = 60_000L
+        const val AUX_FALLBACK_COOLDOWN_MS = 120_000L
+        val META_JSON = Json { encodeDefaults = true }
         val DAY_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
         val FILE_TIME_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH-mm-ss")
 
         fun sanitize(raw: String): String = raw.replace(Regex("[^a-zA-Z0-9_-]"), "_")
 
-        fun formatDateTime(epochMs: Long): String =
-            AlarmClient.TIME_FORMAT.format(Instant.ofEpochMilli(epochMs).atZone(ZoneId.systemDefault()))
+        fun formatDateTime(epochMs: Long, zone: ZoneId): String =
+            AlarmClient.TIME_FORMAT.format(Instant.ofEpochMilli(epochMs).atZone(zone))
 
-        fun buildRecordingRelativePath(serial: String, startEpochMs: Long, id: String): String {
-            val zdt = Instant.ofEpochMilli(startEpochMs).atZone(ZoneId.systemDefault())
+        fun buildRecordingRelativePath(serial: String, startEpochMs: Long, id: String, zone: ZoneId): String {
+            val zdt = Instant.ofEpochMilli(startEpochMs).atZone(zone)
             val day = DAY_FORMAT.format(zdt)
             val time = FILE_TIME_FORMAT.format(zdt)
             return "recordings/${sanitize(serial)}/$day/${time}_$id.mp4"

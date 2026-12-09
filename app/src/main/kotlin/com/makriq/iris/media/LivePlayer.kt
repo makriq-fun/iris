@@ -21,6 +21,7 @@ import com.makriq.iris.data.NodeClient
 import com.makriq.iris.protocol.CameraConnection
 import com.makriq.iris.protocol.StreamEndReason
 import com.makriq.iris.protocol.ams.CameraDevice
+import com.makriq.iris.protocol.node.NodeRecordingDayDto
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.rps.RecordingEntry
 import com.makriq.iris.protocol.rps.StreamQuality
@@ -57,6 +58,7 @@ sealed interface PlayPhase {
 data class PlaybackState(
     val phase: PlayPhase = PlayPhase.Idle,
     val quality: StreamQuality = StreamQuality.HD,
+    val qualityLocked: Boolean = false,
     val fps: Int = 0,
     val kbps: Int = 0,
     val resolution: String? = null,
@@ -66,12 +68,16 @@ data class PlaybackState(
     val ptzActive: PtzDirection? = null,
     val recording: RecordingEntry? = null,
     val nodeRecordingId: String? = null,
+    val isCurrentPinned: Boolean = false,
     val isSeekable: Boolean = false,
     val isMediaPaused: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1f,
+    val hasNextArchive: Boolean = false,
+    val infoMessage: String? = null,
 ) {
-    val isLive: Boolean get() = recording == null
+    val isLive: Boolean get() = recording == null && nodeRecordingId == null
 }
 
 data class ArchiveItem(
@@ -79,6 +85,8 @@ data class ArchiveItem(
     val nodeRecordingId: String? = null,
     val triggerKind: String? = null,
     val sizeBytes: Long = 0L,
+    val startEpochMs: Long = 0L,
+    val pinned: Boolean = false,
 ) {
     val isNodeRecording: Boolean get() = nodeRecordingId != null
 }
@@ -88,8 +96,9 @@ private data class PtzCommand(val direction: PtzDirection, val start: Boolean)
 /**
  * Lifecycle-aware camera stream controller supporting both:
  * - Direct iCSee 6611 TCP streams & SD card playback
- * - Iris Node WebSocket live restreams (reusing [HevcDecoder] & [AudioSink])
- *   and HTTP-Range MP4 archive playback via Media3 [ExoPlayer].
+ * - Iris Node WebSocket live restreams (with dynamic HD/SD quality switching)
+ *   and HTTP-Range MP4 archive playback via Media3 [ExoPlayer] (with speed control,
+ *   pinning, initial seek from events, and automatic next-clip playback).
  */
 class LivePlayer(
     private val context: Context,
@@ -114,7 +123,7 @@ class LivePlayer(
         onFirstFrameRendered = {
             serial?.let { container.cameraStatus.markOnline(it) }
             _state.update {
-                it.copy(phase = PlayPhase.Streaming, quality = desiredQuality)
+                it.copy(phase = PlayPhase.Streaming)
             }
         },
     )
@@ -126,6 +135,9 @@ class LivePlayer(
     private var serial: String? = null
     private var desiredQuality: StreamQuality = container.settings.quality.value
     private var desiredArchive: ArchiveItem? = null
+    private var desiredInitialSeekMs: Long = 0L
+    private var archivePlaylist: List<ArchiveItem> = emptyList()
+    private var currentSpeed: Float = 1f
     private var isForegroundPaused = false
 
     @Volatile
@@ -172,33 +184,96 @@ class LivePlayer(
         }
     }
 
-    fun open(serial: String, quality: StreamQuality) {
+    fun open(
+        serial: String,
+        quality: StreamQuality,
+        initialRecordingId: String? = null,
+        initialSeekMs: Long = 0L,
+    ) {
         this.serial = serial
         this.desiredQuality = quality
-        this.desiredArchive = null
+        this.isForegroundPaused = false
+        if (!initialRecordingId.isNullOrBlank() && container.account.currentNodeClient != null) {
+            this.desiredArchive = ArchiveItem(
+                entry = RecordingEntry(
+                    fileName = "$initialRecordingId.mp4",
+                    startTime = "",
+                    endTime = "",
+                    durationSeconds = 0,
+                    channel = 0,
+                    fileLength = 0L,
+                ),
+                nodeRecordingId = initialRecordingId,
+            )
+            this.desiredInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
+            this.archivePlaylist = emptyList()
+        } else {
+            this.desiredArchive = null
+            this.desiredInitialSeekMs = 0L
+            this.archivePlaylist = emptyList()
+        }
+        restartStream()
+    }
+
+    fun playArchive(
+        item: ArchiveItem,
+        initialSeekMs: Long = 0L,
+        playlist: List<ArchiveItem> = archivePlaylist,
+    ) {
+        this.desiredArchive = item
+        this.desiredInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
+        if (playlist.isNotEmpty()) {
+            this.archivePlaylist = playlist.sortedBy { it.startEpochMs.takeIf { ts -> ts > 0L } ?: Long.MAX_VALUE }
+        }
         this.isForegroundPaused = false
         restartStream()
     }
 
-    fun playArchive(item: ArchiveItem) {
-        this.desiredArchive = item
-        this.isForegroundPaused = false
-        restartStream()
+    fun playNextArchive(): Boolean {
+        val next = findNextArchiveItem() ?: return false
+        playArchive(next, initialSeekMs = 0L, playlist = archivePlaylist)
+        return true
     }
 
     fun returnToLive() {
         if (desiredArchive == null && _state.value.phase is PlayPhase.Streaming) return
         this.desiredArchive = null
+        this.desiredInitialSeekMs = 0L
         this.isForegroundPaused = false
         restartStream()
     }
 
     fun setQuality(quality: StreamQuality) {
-        if (quality == desiredQuality && desiredArchive == null && _state.value.phase is PlayPhase.Streaming) return
         container.settings.setQuality(quality)
+        val node = container.account.currentNodeClient
+        val ws = activeWebSocket
+        if (node != null && desiredArchive == null && ws != null) {
+            if (quality == StreamQuality.SD && _state.value.qualityLocked) {
+                _state.update {
+                    it.copy(infoMessage = "Сервер сейчас ведёт запись в HD — переключение на SD временно недоступно")
+                }
+                return
+            }
+            desiredQuality = quality
+            _state.update {
+                it.copy(
+                    quality = quality,
+                    infoMessage = "Переключение на ${quality.name}…",
+                )
+            }
+            if (!node.sendLiveQuality(ws, quality)) {
+                restartStream()
+            }
+            return
+        }
+        if (quality == desiredQuality && desiredArchive == null && _state.value.phase is PlayPhase.Streaming) return
         desiredQuality = quality
         desiredArchive = null
         restartStream()
+    }
+
+    fun clearInfoMessage() {
+        _state.update { it.copy(infoMessage = null) }
     }
 
     fun retry() {
@@ -231,11 +306,35 @@ class LivePlayer(
         }
     }
 
+    fun cyclePlaybackSpeed() {
+        val next = when {
+            currentSpeed < 1.5f -> 2f
+            currentSpeed < 3f -> 4f
+            else -> 1f
+        }
+        currentSpeed = next
+        exoPlayer?.let { exo ->
+            mainHandler.post { exo.setPlaybackSpeed(next) }
+        }
+        _state.update { it.copy(playbackSpeed = next) }
+    }
+
     fun seekTo(positionMs: Long) {
         val exo = exoPlayer ?: return
         val clamped = positionMs.coerceAtLeast(0L)
         _state.update { it.copy(positionMs = clamped) }
         mainHandler.post { exo.seekTo(clamped) }
+    }
+
+    fun updateCurrentPinned(pinned: Boolean) {
+        desiredArchive = desiredArchive?.copy(pinned = pinned)
+        val currentId = desiredArchive?.nodeRecordingId
+        if (currentId != null) {
+            archivePlaylist = archivePlaylist.map {
+                if (it.nodeRecordingId == currentId) it.copy(pinned = pinned) else it
+            }
+        }
+        _state.update { it.copy(isCurrentPinned = pinned) }
     }
 
     fun ptz(direction: PtzDirection, pressed: Boolean) {
@@ -260,12 +359,12 @@ class LivePlayer(
         restartStream()
     }
 
-    suspend fun loadRecordings(day: LocalDate): Result<List<ArchiveItem>> {
+    suspend fun loadRecordings(day: LocalDate, pinnedOnly: Boolean = false): Result<List<ArchiveItem>> {
         val targetSerial = serial ?: return Result.failure(IllegalStateException("Камера не выбрана"))
         val node = container.account.currentNodeClient
         if (node != null) {
             return runCatching {
-                node.fetchRecordings(targetSerial, day).map { dto ->
+                node.fetchRecordings(targetSerial, day, pinnedOnly = pinnedOnly).map { dto ->
                     ArchiveItem(
                         entry = RecordingEntry(
                             fileName = dto.fileName.ifBlank { "${dto.id}.mp4" },
@@ -278,6 +377,8 @@ class LivePlayer(
                         nodeRecordingId = dto.id,
                         triggerKind = dto.triggerKind,
                         sizeBytes = dto.sizeBytes,
+                        startEpochMs = dto.startEpochMs,
+                        pinned = dto.pinned,
                     )
                 }
             }
@@ -303,6 +404,12 @@ class LivePlayer(
         }
     }
 
+    suspend fun loadRecordingDays(): List<NodeRecordingDayDto> {
+        val targetSerial = serial ?: return emptyList()
+        val node = container.account.currentNodeClient ?: return emptyList()
+        return runCatching { node.fetchRecordingDays(targetSerial) }.getOrDefault(emptyList())
+    }
+
     fun release() {
         ptzChannel.close()
         scope.launch {
@@ -314,10 +421,18 @@ class LivePlayer(
         }
     }
 
+    private fun findNextArchiveItem(): ArchiveItem? {
+        val currentId = desiredArchive?.nodeRecordingId ?: return null
+        val idx = archivePlaylist.indexOfFirst { it.nodeRecordingId == currentId }
+        if (idx < 0 || idx + 1 >= archivePlaylist.size) return null
+        return archivePlaylist[idx + 1]
+    }
+
     private fun restartStream() {
         val targetSerial = serial ?: return
         val quality = desiredQuality
         val archive = desiredArchive
+        val initialSeek = desiredInitialSeekMs
         val node = container.account.currentNodeClient
         scope.launch {
             lifecycleMutex.withLock {
@@ -335,13 +450,16 @@ class LivePlayer(
                     audioOn = !audio.isMuted,
                     recording = archive?.entry,
                     nodeRecordingId = archive?.nodeRecordingId,
+                    isCurrentPinned = archive?.pinned ?: false,
                     isSeekable = isNodeMp4,
                     durationMs = (archive?.entry?.durationSeconds ?: 0) * 1000L,
+                    playbackSpeed = currentSpeed,
+                    hasNextArchive = isNodeMp4 && findNextArchiveItem() != null,
                 )
                 streamJob = scope.launch(Dispatchers.IO) {
                     when {
                         node != null && archive?.nodeRecordingId != null ->
-                            runNodeMp4Playback(node, archive.nodeRecordingId)
+                            runNodeMp4Playback(node, archive.nodeRecordingId, initialSeek)
                         node != null ->
                             runNodeLiveLoop(node, targetSerial)
                         else ->
@@ -366,9 +484,14 @@ class LivePlayer(
     }
 
     @OptIn(UnstableApi::class)
-    private suspend fun runNodeMp4Playback(node: NodeClient, recordingId: String) {
+    private suspend fun runNodeMp4Playback(
+        node: NodeClient,
+        recordingId: String,
+        initialSeekMs: Long,
+    ) {
         val url = node.recordingUrl(recordingId)
         val finished = CompletableDeferred<Unit>()
+        var autoAdvanceToNext = false
         withContext(Dispatchers.Main) {
             val dataSourceFactory = OkHttpDataSource.Factory(node.http)
             val player = ExoPlayer.Builder(context)
@@ -376,6 +499,7 @@ class LivePlayer(
                 .build()
             exoPlayer = player
             player.volume = if (audio.isMuted) 0f else 1f
+            player.setPlaybackSpeed(currentSpeed)
             currentSurface?.let { player.setVideoSurface(it) }
 
             player.addListener(
@@ -406,12 +530,17 @@ class LivePlayer(
                                 }
                             }
                             Player.STATE_ENDED -> {
-                                _state.update {
-                                    it.copy(
-                                        phase = PlayPhase.PlaybackFinished,
-                                        isMediaPaused = true,
-                                        positionMs = it.durationMs,
-                                    )
+                                if (findNextArchiveItem() != null) {
+                                    autoAdvanceToNext = true
+                                    finished.complete(Unit)
+                                } else {
+                                    _state.update {
+                                        it.copy(
+                                            phase = PlayPhase.PlaybackFinished,
+                                            isMediaPaused = true,
+                                            positionMs = it.durationMs,
+                                        )
+                                    }
                                 }
                             }
                             else -> Unit
@@ -437,6 +566,9 @@ class LivePlayer(
             )
             player.setMediaItem(MediaItem.fromUri(url))
             player.prepare()
+            if (initialSeekMs > 0L) {
+                player.seekTo(initialSeekMs)
+            }
             player.play()
         }
 
@@ -462,6 +594,14 @@ class LivePlayer(
             finished.await()
         } catch (cancel: CancellationException) {
             throw cancel
+        }
+
+        if (autoAdvanceToNext && scope.isActive && !isForegroundPaused) {
+            findNextArchiveItem()?.let { next ->
+                scope.launch {
+                    playArchive(next, initialSeekMs = 0L, playlist = archivePlaylist)
+                }
+            }
         }
     }
 
@@ -493,12 +633,31 @@ class LivePlayer(
             val done = CompletableDeferred<Throwable?>()
             val ws = node.openLiveWebSocket(
                 serial = targetSerial,
+                quality = desiredQuality,
                 onVideoUnit = { unit ->
                     byteCounter.addAndGet(unit.size.toLong())
                     decoder.submit(unit)
                     frameCounter.incrementAndGet()
                 },
                 onAudioFrame = { alaw -> audio.enqueueAlaw(alaw) },
+                onMeta = { meta ->
+                    val actualQ = if (meta.quality.equals("SD", ignoreCase = true)) {
+                        StreamQuality.SD
+                    } else {
+                        StreamQuality.HD
+                    }
+                    _state.update { current ->
+                        current.copy(
+                            quality = actualQ,
+                            qualityLocked = meta.qualityLocked,
+                            infoMessage = if (current.infoMessage?.startsWith("Переключение") == true) {
+                                null
+                            } else {
+                                current.infoMessage
+                            },
+                        )
+                    }
+                },
                 onFirstFrame = {
                     container.cameraStatus.markOnline(targetSerial)
                     _state.update { current ->

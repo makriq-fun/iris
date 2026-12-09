@@ -41,6 +41,10 @@ data class AlarmEvent(
     val imageUrl: String,
     val deviceUt: Long,
     val deviceTz: String,
+    val serial: String = "",
+    val epochMs: Long = 0L,
+    val recordingId: String? = null,
+    val recordingOffsetSeconds: Int = 0,
 ) {
     /** Stable cache key without expiring pre-signed query tokens. */
     val stableImageKey: String get() = imageUrl.substringBefore('?')

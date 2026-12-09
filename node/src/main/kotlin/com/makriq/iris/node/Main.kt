@@ -65,6 +65,8 @@ private fun runServer(configFile: File) {
     val config = NodeConfig.load(configFile)
     val dataDir = File(config.storage.dir).apply { mkdirs() }
     val db = NodeDatabase(File(dataDir, "iris-node.db"))
+    // Clean up any leftover temp muxer files from a previous unexpected shutdown.
+    Mp4Muxer(dataDir, config.storage.ffmpegBin).cleanupOrphanedTempFiles(olderThanMs = 0L)
 
     val tlsMaterial = if (config.tls.enabled) {
         TlsBootstrap.ensureLoaded(config.tls).also {

@@ -101,6 +101,10 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
                             imageUrl = if (dto.hasImage) node.eventImageUrl(dto.imagePath) else "",
                             deviceUt = 0L,
                             deviceTz = "",
+                            serial = dto.serial.ifBlank { serial },
+                            epochMs = dto.epochMs,
+                            recordingId = dto.recordingId,
+                            recordingOffsetSeconds = dto.recordingOffsetSeconds,
                         )
                     }
                 } else {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -34,9 +35,13 @@ import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Pets
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -98,6 +103,7 @@ fun EventsScreen(
     onSelectFilter: (EventKind?) -> Unit,
     onRefresh: () -> Unit,
     onSaveBitmap: suspend (Bitmap) -> Boolean,
+    onOpenEventVideo: (serial: String, recordingId: String, seekMs: Long) -> Unit = { _, _, _ -> },
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
@@ -250,6 +256,14 @@ fun EventsScreen(
                                         event = event,
                                         shape = segmentedItemShape(idx, dayEvents.size),
                                         onClick = { openedEvent = event },
+                                        onOpenVideo = event.recordingId?.let { recId ->
+                                            val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
+                                            if (targetSerial.isNotBlank()) {
+                                                { onOpenEventVideo(targetSerial, recId, event.recordingOffsetSeconds * 1_000L) }
+                                            } else {
+                                                null
+                                            }
+                                        },
                                     )
                                     if (idx < dayEvents.lastIndex) {
                                         Spacer(Modifier.height(3.dp))
@@ -264,9 +278,21 @@ fun EventsScreen(
     }
 
     openedEvent?.let { event ->
+        val videoAction = event.recordingId?.let { recId ->
+            val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
+            if (targetSerial.isNotBlank()) {
+                {
+                    openedEvent = null
+                    onOpenEventVideo(targetSerial, recId, event.recordingOffsetSeconds * 1_000L)
+                }
+            } else {
+                null
+            }
+        }
         EventPhotoDialog(
             event = event,
             onDismiss = { openedEvent = null },
+            onOpenVideo = videoAction,
             onSave = { bitmap ->
                 scope.launch {
                     val saved = onSaveBitmap(bitmap)
@@ -284,6 +310,7 @@ private fun EventRow(
     event: AlarmEvent,
     shape: androidx.compose.ui.graphics.Shape,
     onClick: () -> Unit,
+    onOpenVideo: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Surface(
@@ -353,11 +380,24 @@ private fun EventRow(
                 }
             }
 
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (onOpenVideo != null) {
+                FilledTonalIconButton(
+                    onClick = onOpenVideo,
+                    modifier = Modifier.size(38.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PlayArrow,
+                        contentDescription = "Смотреть видео",
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -367,6 +407,7 @@ private fun EventRow(
 private fun EventPhotoDialog(
     event: AlarmEvent,
     onDismiss: () -> Unit,
+    onOpenVideo: (() -> Unit)? = null,
     onSave: (Bitmap) -> Unit,
 ) {
     val context = LocalContext.current
@@ -480,6 +521,21 @@ private fun EventPhotoDialog(
                     ) {
                         Icon(Icons.Rounded.Download, contentDescription = "Сохранить в галерею")
                     }
+                }
+            }
+
+            if (onOpenVideo != null) {
+                Button(
+                    onClick = onOpenVideo,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 24.dp),
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Смотреть на видео")
                 }
             }
         }

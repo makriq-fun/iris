@@ -12,6 +12,8 @@ data class NodeInfoResponse(
     val storageFreeBytes: Long,
     val recordingCount: Int,
     val cameraCount: Int,
+    val pinnedRecordingCount: Int = 0,
+    val timezone: String = "",
 )
 
 @Serializable
@@ -38,6 +40,26 @@ data class NodeRecordingDto(
     val triggerKind: String = "continuous",
     val source: String = "node",
     val fileName: String = "",
+    val startEpochMs: Long = 0L,
+    val pinned: Boolean = false,
+)
+
+@Serializable
+data class NodeRecordingDayDto(
+    val date: String,
+    val count: Int,
+    val pinnedCount: Int = 0,
+)
+
+@Serializable
+data class NodePinRequest(
+    val pinned: Boolean,
+)
+
+@Serializable
+data class NodePinResponse(
+    val id: String,
+    val pinned: Boolean,
 )
 
 @Serializable
@@ -50,6 +72,22 @@ data class NodeEventDto(
     val channel: Int = 0,
     val hasImage: Boolean = false,
     val imagePath: String = "",
+    val epochMs: Long = 0L,
+    val cameraName: String = "",
+    val recordingId: String? = null,
+    val recordingOffsetSeconds: Int = 0,
+)
+
+@Serializable
+data class NodeLiveMeta(
+    val quality: String,
+    val recordingMode: String = "",
+    val qualityLocked: Boolean = false,
+)
+
+@Serializable
+data class NodeLiveCommand(
+    val quality: String,
 )
 
 @Serializable

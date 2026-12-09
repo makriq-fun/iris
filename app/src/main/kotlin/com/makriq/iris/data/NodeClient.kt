@@ -5,10 +5,16 @@ import com.makriq.iris.protocol.node.NodeCameraDto
 import com.makriq.iris.protocol.node.NodeConnectionUri
 import com.makriq.iris.protocol.node.NodeEventDto
 import com.makriq.iris.protocol.node.NodeInfoResponse
+import com.makriq.iris.protocol.node.NodeLiveCommand
 import com.makriq.iris.protocol.node.NodeLiveFrame
+import com.makriq.iris.protocol.node.NodeLiveMeta
+import com.makriq.iris.protocol.node.NodePinRequest
+import com.makriq.iris.protocol.node.NodePinResponse
 import com.makriq.iris.protocol.node.NodePtzRequest
+import com.makriq.iris.protocol.node.NodeRecordingDayDto
 import com.makriq.iris.protocol.node.NodeRecordingDto
 import com.makriq.iris.protocol.rps.PtzDirection
+import com.makriq.iris.protocol.rps.StreamQuality
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
@@ -24,7 +30,9 @@ import okio.ByteString
 import java.io.IOException
 import java.io.OutputStream
 import java.net.URLEncoder
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 
 class NodeHttpException(val statusCode: Int, message: String) : IOException(message)
 
@@ -33,7 +41,7 @@ class NodeHttpException(val statusCode: Int, message: String) : IOException(mess
  *
  * Uses [NodeTls] so both standard CA HTTPS (domain) and SPKI-pinned self-signed TLS
  * (bare VPS IP) work transparently for REST, WebSocket live streams, ExoPlayer MP4 playback,
- * and Coil event/preview images.
+ * event notifications, and Coil event/preview images.
  */
 class NodeClient(
     val connection: NodeConnectionUri,
@@ -42,7 +50,7 @@ class NodeClient(
         bearerToken = connection.token,
     ).build(),
 ) {
-    private val json = Json { ignoreUnknownKeys = true }
+    private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val baseUrl = NodeConnectionUri.normalizeBaseUrl(connection.baseUrl)
 
     suspend fun fetchInfo(): NodeInfoResponse = withContext(Dispatchers.IO) {
@@ -55,17 +63,64 @@ class NodeClient(
         json.decodeFromString(ListSerializer(NodeCameraDto.serializer()), text)
     }
 
-    suspend fun fetchRecordings(serial: String, day: LocalDate): List<NodeRecordingDto> =
+    suspend fun fetchRecordings(
+        serial: String,
+        day: LocalDate,
+        pinnedOnly: Boolean = false,
+    ): List<NodeRecordingDto> = withContext(Dispatchers.IO) {
+        val encodedSerial = encode(serial)
+        val zone = ZoneId.systemDefault()
+        val fromMs = day.atStartOfDay(zone).toInstant().toEpochMilli()
+        val toMs = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1L
+        val query = buildString {
+            append("date=").append(day)
+            append("&fromEpochMs=").append(fromMs)
+            append("&toEpochMs=").append(toMs)
+            if (pinnedOnly) append("&pinnedOnly=1")
+        }
+        val text = getText("/api/v1/cameras/$encodedSerial/recordings?$query")
+        json.decodeFromString(ListSerializer(NodeRecordingDto.serializer()), text)
+    }
+
+    suspend fun fetchRecordingDays(serial: String): List<NodeRecordingDayDto> =
         withContext(Dispatchers.IO) {
             val encodedSerial = encode(serial)
-            val text = getText("/api/v1/cameras/$encodedSerial/recordings?date=$day")
-            json.decodeFromString(ListSerializer(NodeRecordingDto.serializer()), text)
+            val offsetMinutes = ZoneId.systemDefault().rules.getOffset(Instant.now()).totalSeconds / 60
+            val text = getText("/api/v1/cameras/$encodedSerial/recordings/days?tzOffsetMinutes=$offsetMinutes")
+            json.decodeFromString(ListSerializer(NodeRecordingDayDto.serializer()), text)
+        }
+
+    suspend fun setRecordingPinned(recordingId: String, pinned: Boolean): Boolean =
+        withContext(Dispatchers.IO) {
+            val body = json.encodeToString(
+                NodePinRequest.serializer(),
+                NodePinRequest(pinned = pinned),
+            ).toRequestBody("application/json".toMediaType())
+            val req = Request.Builder()
+                .url("$baseUrl/api/v1/recordings/${encode(recordingId)}/pin")
+                .post(body)
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw NodeHttpException(resp.code, "HTTP ${resp.code}")
+                }
+                val text = resp.body?.string().orEmpty()
+                runCatching {
+                    json.decodeFromString(NodePinResponse.serializer(), text).pinned
+                }.getOrDefault(pinned)
+            }
         }
 
     suspend fun fetchEvents(serial: String, limit: Int = 80): List<NodeEventDto> =
         withContext(Dispatchers.IO) {
             val encodedSerial = encode(serial)
             val text = getText("/api/v1/events?serial=$encodedSerial&limit=$limit")
+            json.decodeFromString(ListSerializer(NodeEventDto.serializer()), text)
+        }
+
+    suspend fun fetchRecentEvents(sinceEpochMs: Long, limit: Int = 40): List<NodeEventDto> =
+        withContext(Dispatchers.IO) {
+            val text = getText("/api/v1/events/recent?sinceEpochMs=$sinceEpochMs&limit=$limit")
             json.decodeFromString(ListSerializer(NodeEventDto.serializer()), text)
         }
 
@@ -93,6 +148,16 @@ class NodeClient(
             .url("$baseUrl/api/v1/cameras/${encode(serial)}/preview")
             .get()
             .build()
+        runCatching {
+            http.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) resp.body?.bytes()?.takeIf { it.isNotEmpty() } else null
+            }
+        }.getOrNull()
+    }
+
+    suspend fun downloadImageBytes(url: String): ByteArray? = withContext(Dispatchers.IO) {
+        if (url.isBlank()) return@withContext null
+        val req = Request.Builder().url(url).get().build()
         runCatching {
             http.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) resp.body?.bytes()?.takeIf { it.isNotEmpty() } else null
@@ -130,14 +195,16 @@ class NodeClient(
 
     fun openLiveWebSocket(
         serial: String,
+        quality: StreamQuality,
         onVideoUnit: (ByteArray) -> Unit,
         onAudioFrame: (ByteArray) -> Unit,
+        onMeta: (NodeLiveMeta) -> Unit = {},
         onFirstFrame: () -> Unit,
         onFailure: (Throwable?) -> Unit,
     ): WebSocket {
         val wsUrl = NodeConnectionUri.toWebSocketUrl(
             baseUrl = baseUrl,
-            pathAndQuery = "/api/v1/cameras/${encode(serial)}/live",
+            pathAndQuery = "/api/v1/cameras/${encode(serial)}/live?quality=${quality.name}",
         )
         val req = Request.Builder().url(wsUrl).build()
         var firstSeen = false
@@ -162,7 +229,57 @@ class NodeClient(
                         NodeLiveFrame.TYPE_AUDIO -> {
                             if (payload.isNotEmpty()) onAudioFrame(payload)
                         }
+
+                        NodeLiveFrame.TYPE_META -> {
+                            if (payload.isNotEmpty()) {
+                                runCatching {
+                                    json.decodeFromString(
+                                        NodeLiveMeta.serializer(),
+                                        String(payload, Charsets.UTF_8),
+                                    )
+                                }.getOrNull()?.let(onMeta)
+                            }
+                        }
                     }
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    onFailure(null)
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    val err = if (response != null && response.code == 401) {
+                        NodeHttpException(401, "unauthorized")
+                    } else {
+                        t
+                    }
+                    onFailure(err)
+                }
+            },
+        )
+    }
+
+    fun sendLiveQuality(webSocket: WebSocket, quality: StreamQuality): Boolean =
+        webSocket.send(
+            json.encodeToString(NodeLiveCommand.serializer(), NodeLiveCommand(quality = quality.name)),
+        )
+
+    fun openEventsWebSocket(
+        onEvent: (NodeEventDto) -> Unit,
+        onFailure: (Throwable?) -> Unit,
+    ): WebSocket {
+        val wsUrl = NodeConnectionUri.toWebSocketUrl(
+            baseUrl = baseUrl,
+            pathAndQuery = "/api/v1/events/stream",
+        )
+        val req = Request.Builder().url(wsUrl).build()
+        return http.newWebSocket(
+            req,
+            object : WebSocketListener() {
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    runCatching {
+                        json.decodeFromString(NodeEventDto.serializer(), text)
+                    }.getOrNull()?.let(onEvent)
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {

@@ -120,6 +120,15 @@ fi
 REC_QUALITY="$(prompt_val IRIS_QUALITY "Качество записи (HD / SD)" "HD")"
 MAX_GB="$(prompt_val IRIS_MAX_GB "Лимит хранилища в ГБ" "40")"
 RETENTION_DAYS="$(prompt_val IRIS_RETENTION_DAYS "Хранить записи не дольше (дней)" "14")"
+
+DETECTED_TZ="UTC"
+if [ -f /etc/timezone ]; then
+  DETECTED_TZ="$(cat /etc/timezone)"
+elif [ -L /etc/localtime ]; then
+  DETECTED_TZ="$(readlink -f /etc/localtime | sed 's|.*/zoneinfo/||')"
+fi
+NODE_TZ="$(prompt_val IRIS_TIMEZONE "Часовой пояс сервера (например Europe/Moscow)" "$DETECTED_TZ")"
+
 FIRST_USER="$(prompt_val IRIS_FIRST_USER "Имя первого доступа (устройства)" "owner")"
 
 mkdir -p "$INSTALL_DIR/data"
@@ -130,14 +139,14 @@ json_escape() {
 
 cat > "$INSTALL_DIR/config.json" <<EOF
 {
-  "listenHost": "0.0.0.0",
-  "listenPort": ${LISTEN_PORT},
-  "publicUrl": "$(json_escape "$PUBLIC_URL")",
-  "tls": {
-    "enabled": ${TLS_ENABLED},
-    "keystorePath": "/data/tls/node.p12",
-    "keystorePassword": "iris-node-tls",
-    "sanHosts": ["$(json_escape "$PUBLIC_HOST")"]
+  "server": {
+    "port": ${LISTEN_PORT},
+    "publicUrl": "$(json_escape "$PUBLIC_URL")",
+    "timezone": "$(json_escape "$NODE_TZ")",
+    "tls": {
+      "enabled": ${TLS_ENABLED},
+      "sanHosts": ["$(json_escape "$PUBLIC_HOST")"]
+    }
   },
   "icsee": {
     "login": "$(json_escape "$ICSEE_LOGIN")",
@@ -145,47 +154,32 @@ cat > "$INSTALL_DIR/config.json" <<EOF
     "region": "$(json_escape "$ICSEE_REGION")"
   },
   "storage": {
-    "dir": "/data",
     "maxGb": ${MAX_GB},
     "retentionDays": ${RETENTION_DAYS},
-    "segmentMinutes": 5,
-    "ffmpegBin": "ffmpeg"
+    "segmentMinutes": 5
   },
   "recording": {
     "mode": "${REC_MODE}",
     "quality": "${REC_QUALITY}",
-    "syncEvents": true,
-    "eventPollIntervalSeconds": 5,
-    "sdSyncIntervalMinutes": 10,
     "motion": {
-      "eventKinds": [
-        "HUMAN",
-        "MOTION",
-        "VEHICLE",
-        "DOORBELL",
-        "PET",
-        "LINE_CROSS",
-        "AREA_INTRUSION",
-        "FACE"
-      ],
+      "keepStreamAlive": ${KEEP_ALIVE},
       "preBufferSeconds": 12,
       "postBufferSeconds": 20,
-      "keepStreamAlive": ${KEEP_ALIVE},
       "maxClipSeconds": 300
     },
-    "cameras": [],
+    "events": {
+      "enabled": true,
+      "pollIntervalSeconds": 5
+    },
+    "sdSyncIntervalMinutes": 10
+  },
+  "cameras": {
+    "only": [],
     "overrides": {}
   }
 }
 EOF
 chmod 600 "$INSTALL_DIR/config.json"
-
-DETECTED_TZ="UTC"
-if [ -f /etc/timezone ]; then
-  DETECTED_TZ="$(cat /etc/timezone)"
-elif [ -L /etc/localtime ]; then
-  DETECTED_TZ="$(readlink -f /etc/localtime | sed 's|.*/zoneinfo/||')"
-fi
 
 cat > "$INSTALL_DIR/docker-compose.yml" <<EOF
 services:
@@ -196,7 +190,7 @@ services:
     ports:
       - "${LISTEN_PORT}:${LISTEN_PORT}"
     environment:
-      - TZ=${DETECTED_TZ}
+      - TZ=${NODE_TZ}
       - IRIS_CONFIG=/config/config.json
     volumes:
       - ./config.json:/config/config.json:ro

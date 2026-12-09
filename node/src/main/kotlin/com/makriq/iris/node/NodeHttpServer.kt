@@ -3,11 +3,15 @@ package com.makriq.iris.node
 import com.makriq.iris.protocol.node.NodeErrorResponse
 import com.makriq.iris.protocol.node.NodeEventDto
 import com.makriq.iris.protocol.node.NodeInfoResponse
+import com.makriq.iris.protocol.node.NodeLiveCommand
+import com.makriq.iris.protocol.node.NodePinRequest
+import com.makriq.iris.protocol.node.NodePinResponse
 import com.makriq.iris.protocol.node.NodePtzRequest
+import com.makriq.iris.protocol.node.NodeRecordingDayDto
 import com.makriq.iris.protocol.node.NodeRecordingDto
 import com.makriq.iris.protocol.rps.PtzDirection
+import com.makriq.iris.protocol.rps.StreamQuality
 import io.ktor.http.ContentDisposition
-import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
@@ -37,6 +41,7 @@ import io.ktor.server.websocket.webSocket
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
+import io.ktor.websocket.readText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -44,11 +49,12 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.time.Instant
 import java.time.LocalDate
-import java.time.ZoneId
+import java.time.ZoneOffset
 import kotlin.time.Duration.Companion.seconds
 
-const val IRIS_NODE_VERSION = "1.2.0"
+const val IRIS_NODE_VERSION = "1.3.0"
 
 fun buildIrisNodeServer(
     config: NodeConfig,
@@ -99,14 +105,14 @@ fun Application.configureIrisNodeModule(
     startedAtMs: Long = System.currentTimeMillis(),
 ) {
     val dataDir = File(config.storage.dir)
+    val serverZone = config.resolvedZoneId()
+    val apiJson = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+    }
 
     install(ContentNegotiation) {
-        json(
-            Json {
-                ignoreUnknownKeys = true
-                encodeDefaults = true
-            },
-        )
+        json(apiJson)
     }
     install(PartialContent)
     install(WebSockets) {
@@ -150,6 +156,8 @@ fun Application.configureIrisNodeModule(
                     storageFreeBytes = freeBytes,
                     recordingCount = stats.recordingCount,
                     cameraCount = hub.cameraCount(),
+                    pinnedRecordingCount = stats.pinnedRecordingCount,
+                    timezone = serverZone.id,
                 ),
             )
         }
@@ -194,17 +202,27 @@ fun Application.configureIrisNodeModule(
         get("/api/v1/cameras/{serial}/recordings") {
             call.requireAuth() ?: return@get
             val serial = call.parameters["serial"].orEmpty()
-            val dateStr = call.request.queryParameters["date"]
-            val day = runCatching {
-                if (dateStr.isNullOrBlank()) LocalDate.now() else LocalDate.parse(dateStr)
-            }.getOrElse {
-                call.respond(HttpStatusCode.BadRequest, NodeErrorResponse("invalid_date"))
-                return@get
+            val pinnedOnly = call.request.queryParameters["pinnedOnly"] == "1" ||
+                call.request.queryParameters["pinnedOnly"].equals("true", ignoreCase = true)
+            val fromParam = call.request.queryParameters["fromEpochMs"]?.toLongOrNull()
+            val toParam = call.request.queryParameters["toEpochMs"]?.toLongOrNull()
+
+            val (fromMs, toMs) = if (fromParam != null && toParam != null) {
+                fromParam to toParam
+            } else {
+                val dateStr = call.request.queryParameters["date"]
+                val day = runCatching {
+                    if (dateStr.isNullOrBlank()) LocalDate.now(serverZone) else LocalDate.parse(dateStr)
+                }.getOrElse {
+                    call.respond(HttpStatusCode.BadRequest, NodeErrorResponse("invalid_date"))
+                    return@get
+                }
+                val start = day.atStartOfDay(serverZone).toInstant().toEpochMilli()
+                val end = day.plusDays(1).atStartOfDay(serverZone).toInstant().toEpochMilli() - 1L
+                start to end
             }
-            val zone = ZoneId.systemDefault()
-            val fromMs = day.atStartOfDay(zone).toInstant().toEpochMilli()
-            val toMs = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli() - 1L
-            val rows = db.listRecordingsInRange(serial, fromMs, toMs)
+
+            val rows = db.listRecordingsInRange(serial, fromMs, toMs, pinnedOnly = pinnedOnly)
             call.respond(
                 rows.map { row ->
                     NodeRecordingDto(
@@ -217,9 +235,53 @@ fun Application.configureIrisNodeModule(
                         triggerKind = row.triggerKind,
                         source = row.source,
                         fileName = File(row.filePath).name,
+                        startEpochMs = row.startEpochMs,
+                        pinned = row.pinned,
                     )
                 },
             )
+        }
+
+        get("/api/v1/cameras/{serial}/recordings/days") {
+            call.requireAuth() ?: return@get
+            val serial = call.parameters["serial"].orEmpty()
+            val tzOffsetMin = call.request.queryParameters["tzOffsetMinutes"]?.toIntOrNull()
+            val targetZone = if (tzOffsetMin != null) {
+                ZoneOffset.ofTotalSeconds((tzOffsetMin.coerceIn(-14 * 60, 14 * 60)) * 60)
+            } else {
+                serverZone
+            }
+            val timestamps = db.listRecordingTimestamps(serial)
+            val grouped = LinkedHashMap<LocalDate, Pair<Int, Int>>()
+            for ((epochMs, pinned) in timestamps) {
+                val day = Instant.ofEpochMilli(epochMs).atZone(targetZone).toLocalDate()
+                val prev = grouped[day] ?: (0 to 0)
+                grouped[day] = (prev.first + 1) to (prev.second + if (pinned) 1 else 0)
+            }
+            call.respond(
+                grouped.entries.map { (day, counts) ->
+                    NodeRecordingDayDto(
+                        date = day.toString(),
+                        count = counts.first,
+                        pinnedCount = counts.second,
+                    )
+                },
+            )
+        }
+
+        post("/api/v1/recordings/{id}/pin") {
+            call.requireAuth() ?: return@post
+            val id = call.parameters["id"].orEmpty()
+            val body = runCatching { call.receive<NodePinRequest>() }.getOrNull()
+            if (body == null) {
+                call.respond(HttpStatusCode.BadRequest, NodeErrorResponse("invalid_body"))
+                return@post
+            }
+            if (!db.setRecordingPinned(id, body.pinned)) {
+                call.respond(HttpStatusCode.NotFound, NodeErrorResponse("recording_not_found"))
+                return@post
+            }
+            call.respond(NodePinResponse(id = id, pinned = body.pinned))
         }
 
         get("/api/v1/recordings/{id}") {
@@ -256,21 +318,56 @@ fun Application.configureIrisNodeModule(
                 return@get
             }
             val rows = db.listEvents(serial, limit)
-            call.respond(
-                rows.map { row ->
-                    val hasImg = row.imagePath.isNotBlank() && File(dataDir, row.imagePath).exists()
-                    NodeEventDto(
-                        id = row.id,
-                        serial = row.serial,
-                        timeText = row.timeText,
-                        kind = row.kind,
-                        rawEvent = row.rawEvent,
-                        channel = row.channel,
-                        hasImage = hasImg,
-                        imagePath = if (hasImg) "/api/v1/events/${row.id}/image" else "",
-                    )
-                },
-            )
+            call.respond(rows.map { hub.toEventDto(it) })
+        }
+
+        get("/api/v1/events/recent") {
+            call.requireAuth() ?: return@get
+            val since = call.request.queryParameters["sinceEpochMs"]?.toLongOrNull() ?: 0L
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 50
+            val rows = db.listEventsSince(since, limit)
+            call.respond(rows.map { hub.toEventDto(it) })
+        }
+
+        webSocket("/api/v1/events/stream") {
+            val header = call.request.headers[HttpHeaders.Authorization]
+            val raw = when {
+                header != null && header.startsWith("Bearer ", ignoreCase = true) ->
+                    header.substring(7).trim()
+                else -> call.request.queryParameters["token"]?.trim().orEmpty()
+            }
+            val token = db.verifyToken(raw)
+            if (token == null) {
+                close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "unauthorized"))
+                return@webSocket
+            }
+
+            val revokeWatch = launch(Dispatchers.IO) {
+                while (isActive) {
+                    delay(5_000L)
+                    if (!db.isTokenNameActive(token.name)) {
+                        runCatching { close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "revoked")) }
+                        break
+                    }
+                }
+            }
+            val sender = launch(Dispatchers.IO) {
+                try {
+                    hub.eventStream.collect { dto ->
+                        send(Frame.Text(apiJson.encodeToString(NodeEventDto.serializer(), dto)))
+                    }
+                } catch (_: Throwable) {
+                    // Client disconnected
+                }
+            }
+            try {
+                for (frame in incoming) {
+                    if (frame is Frame.Close) break
+                }
+            } finally {
+                revokeWatch.cancel()
+                sender.cancel()
+            }
         }
 
         get("/api/v1/events/{id}/image") {
@@ -309,7 +406,15 @@ fun Application.configureIrisNodeModule(
                 return@webSocket
             }
 
-            val subscriber = worker.subscribeLive(token.name)
+            val requestedQuality = call.request.queryParameters["quality"]?.let { q ->
+                when {
+                    q.equals("HD", ignoreCase = true) -> StreamQuality.HD
+                    q.equals("SD", ignoreCase = true) -> StreamQuality.SD
+                    else -> null
+                }
+            }
+
+            val subscriber = worker.subscribeLive(token.name, requestedQuality = requestedQuality)
             // Periodically verify the token has not been revoked while streaming.
             val revokeWatch = launch(Dispatchers.IO) {
                 while (isActive) {
@@ -333,7 +438,23 @@ fun Application.configureIrisNodeModule(
             }
             try {
                 for (frame in incoming) {
-                    if (frame is Frame.Close) break
+                    when (frame) {
+                        is Frame.Close -> break
+                        is Frame.Text -> {
+                            val cmd = runCatching {
+                                apiJson.decodeFromString(NodeLiveCommand.serializer(), frame.readText())
+                            }.getOrNull()
+                            val nextQ = when {
+                                cmd?.quality.equals("HD", ignoreCase = true) -> StreamQuality.HD
+                                cmd?.quality.equals("SD", ignoreCase = true) -> StreamQuality.SD
+                                else -> null
+                            }
+                            if (nextQ != null) {
+                                worker.updateSubscriberQuality(subscriber, nextQ)
+                            }
+                        }
+                        else -> Unit
+                    }
                 }
             } finally {
                 revokeWatch.cancel()

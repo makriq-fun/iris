@@ -77,11 +77,23 @@ class RetentionWorker(
             }
         }
 
-        if (deletedRecordings > 0 || deletedEvents > 0) {
+        // 3. Remove orphaned temp muxer files older than 6 hours (crash leftovers).
+        val tmpDir = File(dataDir, "tmp")
+        var deletedTmp = 0
+        if (tmpDir.isDirectory) {
+            tmpDir.listFiles()?.forEach { file ->
+                if (file.isFile && (nowMs - file.lastModified()) >= ORPHAN_TMP_MAX_AGE_MS) {
+                    if (runCatching { file.delete() }.getOrDefault(false)) deletedTmp++
+                }
+            }
+        }
+
+        if (deletedRecordings > 0 || deletedEvents > 0 || deletedTmp > 0) {
             log.info(
-                "Retention pruned {} recordings and {} events (used={} MB / {} MB)",
+                "Retention pruned {} recordings, {} events, {} stale temp files (used={} MB / {} MB)",
                 deletedRecordings,
                 deletedEvents,
+                deletedTmp,
                 stats.totalRecordingBytes / (1024 * 1024),
                 maxBytes / (1024 * 1024),
             )
@@ -103,5 +115,6 @@ class RetentionWorker(
 
     private companion object {
         const val PRUNE_INTERVAL_MS = 5L * 60 * 1_000
+        const val ORPHAN_TMP_MAX_AGE_MS = 6L * 3_600_000L
     }
 }

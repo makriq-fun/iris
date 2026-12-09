@@ -56,15 +56,19 @@ iris-node update                  # скачать свежий образ из 
 ### Переопределение настроек на конкретную камеру
 ```json
 "recording": {
-  "mode": "motion",
+  "mode": "sd_continuous_hd_motion",
   "quality": "HD",
-  "motion": { "keepStreamAlive": true, "preBufferSeconds": 12, "postBufferSeconds": 20 },
+  "motion": { "keepStreamAlive": true, "preBufferSeconds": 12, "postBufferSeconds": 20 }
+},
+"cameras": {
+  "only": [],
   "overrides": {
     "SERIAL_ДАЧА": { "mode": "motion", "keepStreamAlive": false },
     "SERIAL_ВХОД": { "mode": "continuous", "quality": "HD" }
   }
 }
 ```
+*(Старый плоский формат `config.json` из v1.2 также поддерживается автоматически.)*
 
 ## Локальная сборка Docker-образа
 

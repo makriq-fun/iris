@@ -11,11 +11,22 @@ import com.makriq.iris.data.ReleaseInfo
 import com.makriq.iris.data.SignInResult
 import com.makriq.iris.data.ThemeMode
 import com.makriq.iris.data.UpdateState
+import com.makriq.iris.notifications.EventNotificationManager
+import com.makriq.iris.protocol.alarm.EventKind
+import com.makriq.iris.protocol.node.NodeConnectionUri
 import com.makriq.iris.protocol.rps.StreamQuality
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+
+data class PendingCameraLaunch(
+    val serial: String,
+    val recordingId: String? = null,
+    val seekMs: Long = 0L,
+)
 
 class AppViewModel(val container: AppContainer) : ViewModel() {
 
@@ -34,6 +45,16 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     val updateState: StateFlow<UpdateState> = container.updater.state
     val hasGitHubToken: StateFlow<Boolean> = container.updater.hasToken
 
+    val notificationsEnabled: StateFlow<Boolean> = container.settings.notificationsEnabled
+    val notificationsInstant: StateFlow<Boolean> = container.settings.notificationsInstant
+    val notificationKinds: StateFlow<Set<EventKind>> = container.settings.notificationKinds
+
+    private val _pendingNodeUri = MutableStateFlow<NodeConnectionUri?>(null)
+    val pendingNodeUri: StateFlow<NodeConnectionUri?> = _pendingNodeUri.asStateFlow()
+
+    private val _pendingCameraLaunch = MutableStateFlow<PendingCameraLaunch?>(null)
+    val pendingCameraLaunch: StateFlow<PendingCameraLaunch?> = _pendingCameraLaunch.asStateFlow()
+
     private var updateJob: Job? = null
 
     init {
@@ -41,6 +62,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
             container.updater.init()
             container.account.restore()
             syncStatusesAndPreviews()
+            EventNotificationManager.syncBackgroundMonitoring(container.appContext, container)
             launch { container.updater.checkIfDue() }
         }
     }
@@ -54,6 +76,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         val result = container.account.signIn(login, password, regionId, rememberPassword)
         if (result is SignInResult.Success) {
             container.settings.setRegionId(regionId)
+            EventNotificationManager.syncBackgroundMonitoring(container.appContext, container)
             viewModelScope.launch { syncStatusesAndPreviews() }
         }
         return result
@@ -66,6 +89,8 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     ): SignInResult {
         val result = container.account.signInNode(baseUrl, token, tlsPin)
         if (result is SignInResult.Success) {
+            _pendingNodeUri.value = null
+            EventNotificationManager.syncBackgroundMonitoring(container.appContext, container)
             viewModelScope.launch { syncStatusesAndPreviews() }
         }
         return result
@@ -146,7 +171,44 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     }
 
     fun signOut() {
-        viewModelScope.launch { container.account.signOut() }
+        viewModelScope.launch {
+            container.account.signOut()
+            EventNotificationManager.syncBackgroundMonitoring(container.appContext, container)
+        }
+    }
+
+    fun setNotificationsEnabled(enabled: Boolean) {
+        container.settings.setNotificationsEnabled(enabled)
+        EventNotificationManager.syncBackgroundMonitoring(container.appContext, container)
+    }
+
+    fun setNotificationsInstant(instant: Boolean) {
+        container.settings.setNotificationsInstant(instant)
+        EventNotificationManager.syncBackgroundMonitoring(container.appContext, container)
+    }
+
+    fun toggleNotificationKind(kind: EventKind) {
+        container.settings.toggleNotificationKind(kind)
+    }
+
+    fun onDeepLinkUri(raw: String) {
+        NodeConnectionUri.parse(raw)?.let { parsed ->
+            _pendingNodeUri.value = parsed
+        }
+    }
+
+    fun consumePendingNodeUri() {
+        _pendingNodeUri.value = null
+    }
+
+    fun onCameraNotificationLaunch(serial: String, recordingId: String?, seekMs: Long) {
+        if (serial.isNotBlank()) {
+            _pendingCameraLaunch.value = PendingCameraLaunch(serial, recordingId, seekMs)
+        }
+    }
+
+    fun consumePendingCameraLaunch() {
+        _pendingCameraLaunch.value = null
     }
 
     fun clearNotice() = container.account.clearNotice()
