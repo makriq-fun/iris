@@ -142,6 +142,9 @@ fun IrisApp(
                     onSignIn = { login, password, region, remember ->
                         appVm.signIn(login, password, region, remember)
                     },
+                    onSignInNode = { baseUrl, token, tlsPin ->
+                        appVm.signInNode(baseUrl, token, tlsPin)
+                    },
                 )
             }
 
@@ -149,7 +152,27 @@ fun IrisApp(
                 SignedInShell(
                     appVm = appVm,
                     container = container,
-                    accountState = state,
+                    loginLabel = state.login,
+                    devices = state.devices,
+                    refreshing = state.refreshing,
+                    icseeState = state,
+                    nodeState = null,
+                    versionName = versionName,
+                )
+            }
+
+            is AccountState.NodeSignedIn -> {
+                val hostLabel = state.connection.baseUrl
+                    .removePrefix("https://")
+                    .removePrefix("http://")
+                SignedInShell(
+                    appVm = appVm,
+                    container = container,
+                    loginLabel = state.info.tokenName.ifBlank { hostLabel },
+                    devices = state.devices,
+                    refreshing = state.refreshing,
+                    icseeState = null,
+                    nodeState = state,
                     versionName = versionName,
                 )
             }
@@ -161,7 +184,11 @@ fun IrisApp(
 private fun SignedInShell(
     appVm: AppViewModel,
     container: AppContainer,
-    accountState: AccountState.SignedIn,
+    loginLabel: String,
+    devices: List<com.makriq.iris.protocol.ams.CameraDevice>,
+    refreshing: Boolean,
+    icseeState: AccountState.SignedIn?,
+    nodeState: AccountState.NodeSignedIn?,
     versionName: String,
 ) {
     val navController = rememberNavController()
@@ -237,8 +264,8 @@ private fun SignedInShell(
                 val updateState by appVm.updateState.collectAsStateWithLifecycle()
                 val hasGitHubToken by appVm.hasGitHubToken.collectAsStateWithLifecycle()
                 val cameraOrder by appVm.cameraOrder.collectAsStateWithLifecycle()
-                val orderedDevices = remember(accountState.devices, cameraOrder) {
-                    CameraOrder.apply(accountState.devices, cameraOrder)
+                val orderedDevices = remember(devices, cameraOrder) {
+                    CameraOrder.apply(devices, cameraOrder)
                 }
                 var isDraggingCamera by remember { mutableStateOf(false) }
 
@@ -263,12 +290,12 @@ private fun SignedInShell(
                 ) { page ->
                     when (page) {
                         0 -> HomeScreen(
-                            login = accountState.login,
+                            login = loginLabel,
                             devices = orderedDevices,
                             statuses = statuses,
                             thumbVersions = thumbVersions,
                             snapshots = container.snapshots,
-                            refreshing = accountState.refreshing,
+                            refreshing = refreshing,
                             onDraggingChange = { isDraggingCamera = it },
                             onReorderCameras = appVm::setCameraOrder,
                             onOpenCamera = { device ->
@@ -290,8 +317,9 @@ private fun SignedInShell(
                         )
 
                         else -> SettingsScreen(
-                            login = accountState.login,
-                            session = accountState.session,
+                            login = loginLabel,
+                            session = icseeState?.session,
+                            nodeState = nodeState,
                             hasStoredPassword = hasStoredPassword,
                             theme = theme,
                             dynamicColor = dynamicColor,
@@ -345,13 +373,18 @@ private fun SignedInShell(
 
                 LiveScreen(
                     device = device,
+                    isNodeMode = liveVm.isNodeMode,
                     state = playback,
                     archiveState = archive,
                     onBack = { navController.popBackStack() },
                     onAttachSurface = liveVm::attachSurface,
                     onQuality = liveVm::setQuality,
                     onToggleAudio = liveVm::toggleAudio,
+                    onTogglePlayPause = liveVm::togglePlayPause,
+                    onSeekTo = liveVm::seekTo,
                     onSaveSnapshot = liveVm::saveSnapshot,
+                    onSaveNodeRecording = liveVm::saveNodeRecording,
+                    onSaveCurrentNodeRecording = liveVm::saveCurrentNodeRecording,
                     onUpdateThumbnail = liveVm::updatePreviewThumbnail,
                     onPtz = liveVm::ptz,
                     onRetry = liveVm::retry,
@@ -359,7 +392,7 @@ private fun SignedInShell(
                     onOpenArchive = liveVm::openArchive,
                     onCloseArchive = liveVm::closeArchive,
                     onSelectArchiveDay = liveVm::selectArchiveDay,
-                    onPlayRecording = liveVm::playRecording,
+                    onPlayArchive = liveVm::playArchive,
                 )
             }
         }

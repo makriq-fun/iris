@@ -40,10 +40,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             container.updater.init()
             container.account.restore()
-            val signed = container.account.state.value as? AccountState.SignedIn
-            if (signed != null && signed.devices.isNotEmpty()) {
-                launch { container.cameraStatus.refreshAll(signed.devices) }
-            }
+            syncStatusesAndPreviews()
             launch { container.updater.checkIfDue() }
         }
     }
@@ -57,10 +54,19 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         val result = container.account.signIn(login, password, regionId, rememberPassword)
         if (result is SignInResult.Success) {
             container.settings.setRegionId(regionId)
-            val signed = container.account.state.value as? AccountState.SignedIn
-            if (signed != null) {
-                viewModelScope.launch { container.cameraStatus.refreshAll(signed.devices) }
-            }
+            viewModelScope.launch { syncStatusesAndPreviews() }
+        }
+        return result
+    }
+
+    suspend fun signInNode(
+        baseUrl: String,
+        token: String,
+        tlsPin: String?,
+    ): SignInResult {
+        val result = container.account.signInNode(baseUrl, token, tlsPin)
+        if (result is SignInResult.Success) {
+            viewModelScope.launch { syncStatusesAndPreviews() }
         }
         return result
     }
@@ -69,16 +75,40 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         container.updater.resumePendingInstallIfPermitted()
         viewModelScope.launch {
             container.account.refreshIfNeeded()
+            syncStatusesAndPreviews()
         }
     }
 
     fun refreshDevicesAndStatuses() {
         viewModelScope.launch {
             container.account.refreshDevices()
-            val signed = container.account.state.value as? AccountState.SignedIn
-            if (signed != null) {
-                container.cameraStatus.refreshAll(signed.devices)
+            syncStatusesAndPreviews()
+        }
+    }
+
+    private suspend fun syncStatusesAndPreviews() {
+        when (val st = container.account.state.value) {
+            is AccountState.SignedIn -> {
+                if (st.devices.isNotEmpty()) {
+                    container.cameraStatus.refreshAll(st.devices)
+                }
             }
+            is AccountState.NodeSignedIn -> {
+                container.cameraStatus.applyNodeStatuses(
+                    st.nodeCameras.mapValues { it.value.online },
+                )
+                val node = container.account.currentNodeClient ?: return
+                for (cam in st.nodeCameras.values) {
+                    if (cam.hasPreview) {
+                        viewModelScope.launch {
+                            node.downloadPreviewBytes(cam.serial)?.let { bytes ->
+                                container.snapshots.savePreviewThumbnailBytes(cam.serial, bytes)
+                            }
+                        }
+                    }
+                }
+            }
+            else -> Unit
         }
     }
 

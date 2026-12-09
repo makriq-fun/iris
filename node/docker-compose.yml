@@ -1,0 +1,13 @@
+services:
+  iris-node:
+    image: ghcr.io/makriq-fun/iris-node:latest
+    container_name: iris-node
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      - TZ=Europe/Moscow
+      - IRIS_CONFIG=/config/config.json
+    volumes:
+      - ./config.json:/config/config.json:ro
+      - ./data:/data

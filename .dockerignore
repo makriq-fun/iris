@@ -1,0 +1,10 @@
+.git
+.gradle
+.kotlin
+app
+keystore
+local.properties
+node/build
+protocol/build
+*.apk
+*.jks

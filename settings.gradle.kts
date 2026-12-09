@@ -22,4 +22,7 @@ dependencyResolutionManagement {
 
 rootProject.name = "Iris"
 include(":protocol")
-include(":app")
+include(":node")
+if (gradle.startParameter.projectProperties["skipApp"] != "true") {
+    include(":app")
+}

@@ -60,4 +60,14 @@ class CameraStatusRepository(private val statusClient: StatusClient) {
     fun markOnline(serial: String) {
         _statuses.update { it + (serial to CameraReachability.ONLINE) }
     }
+
+    fun applyNodeStatuses(onlineBySerial: Map<String, Boolean>) {
+        _statuses.update { current ->
+            val next = current.toMutableMap()
+            for ((serial, isOnline) in onlineBySerial) {
+                next[serial] = if (isOnline) CameraReachability.ONLINE else CameraReachability.OFFLINE
+            }
+            next
+        }
+    }
 }

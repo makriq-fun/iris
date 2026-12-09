@@ -32,10 +32,10 @@ class AppContainer(context: Context) {
     val snapshots = SnapshotStore(appContext)
     val updater = AppUpdater(appContext, http, BuildConfig.VERSION_NAME)
 
-    /** Coil 3 image loader sharing our pinned TLS OkHttpClient + bounded disk/memory caches. */
+    /** Coil 3 image loader sharing our pinned TLS OkHttpClient (or active Iris Node client). */
     val imageLoader: ImageLoader = ImageLoader.Builder(appContext)
         .components {
-            add(OkHttpNetworkFetcherFactory(callFactory = { http }))
+            add(OkHttpNetworkFetcherFactory(callFactory = { account.activeNodeHttpClient() ?: http }))
         }
         .memoryCache {
             MemoryCache.Builder()

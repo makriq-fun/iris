@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.BrightnessAuto
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Hd
 import androidx.compose.material.icons.rounded.Info
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Sd
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material3.AlertDialog
@@ -40,6 +42,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LinearWavyProgressIndicator
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
@@ -60,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.makriq.iris.data.AccountState
 import com.makriq.iris.data.ReleaseInfo
 import com.makriq.iris.data.ThemeMode
 import com.makriq.iris.data.UpdateState
@@ -76,7 +80,8 @@ import java.util.Locale
 @Composable
 fun SettingsScreen(
     login: String,
-    session: AccountSession,
+    session: AccountSession?,
+    nodeState: AccountState.NodeSignedIn?,
     hasStoredPassword: Boolean,
     theme: ThemeMode,
     dynamicColor: Boolean,
@@ -128,82 +133,183 @@ fun SettingsScreen(
                     bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
                 ),
         ) {
-            SectionHeader("Аккаунт")
-            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Surface(
-                    shape = segmentedItemShape(0, 2),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(18.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            if (nodeState != null) {
+                SectionHeader("Сервер Iris")
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Surface(
+                        shape = segmentedItemShape(0, 2),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                            modifier = Modifier.size(46.dp),
+                        Row(
+                            modifier = Modifier.padding(18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(46.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(Icons.Rounded.Dns, contentDescription = null)
+                                }
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
                                 Text(
-                                    text = login.take(1).uppercase(),
-                                    style = MaterialTheme.typography.titleLarge,
+                                    text = nodeState.connection.baseUrl
+                                        .removePrefix("https://")
+                                        .removePrefix("http://"),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = buildString {
+                                        if (nodeState.info.tokenName.isNotBlank()) {
+                                            append("Подключено как ${nodeState.info.tokenName}")
+                                        } else {
+                                            append("Iris Node")
+                                        }
+                                        if (nodeState.info.version.isNotBlank()) {
+                                            append(" · v${nodeState.info.version}")
+                                        }
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
                         }
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = login,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = "${regionTitle(session.regionId)} · ${expiryText(session)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                    }
+
+                    Surface(
+                        shape = segmentedItemShape(1, 2),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Rounded.Storage,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                Spacer(Modifier.width(14.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Хранилище записей",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                    val usedGb = nodeState.info.storageUsedBytes / (1024.0 * 1024.0 * 1024.0)
+                                    val limitGb = nodeState.info.storageLimitBytes / (1024.0 * 1024.0 * 1024.0)
+                                    Text(
+                                        text = String.format(
+                                            Locale.US,
+                                            "%.2f / %.0f ГБ · %d записей",
+                                            usedGb,
+                                            limitGb.coerceAtLeast(1.0),
+                                            nodeState.info.recordingCount,
+                                        ),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (nodeState.info.storageLimitBytes > 0L) {
+                                Spacer(Modifier.height(10.dp))
+                                val ratio = (
+                                    nodeState.info.storageUsedBytes.toFloat() /
+                                        nodeState.info.storageLimitBytes.toFloat()
+                                    ).coerceIn(0f, 1f)
+                                LinearProgressIndicator(
+                                    progress = { ratio },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
                         }
                     }
                 }
-
-                Surface(
-                    shape = segmentedItemShape(1, 2),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            } else if (session != null) {
+                SectionHeader("Аккаунт")
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Surface(
+                        shape = segmentedItemShape(0, 2),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Icon(
-                            Icons.Rounded.Key,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Spacer(Modifier.width(14.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = if (hasStoredPassword) "Пароль сохранён" else "Пароль не сохранён",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                            )
-                            Text(
-                                text = if (hasStoredPassword) {
-                                    "Сессия продлевается автоматически"
-                                } else {
-                                    "После истечения токена потребуется вход"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                        Row(
+                            modifier = Modifier.padding(18.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(46.dp),
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = login.take(1).uppercase(),
+                                        style = MaterialTheme.typography.titleLarge,
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = login,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${regionTitle(session.regionId)} · ${expiryText(session)}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
-                        if (hasStoredPassword) {
-                            TextButton(onClick = { confirmForgetPassword = true }) {
-                                Text("Забыть", color = MaterialTheme.colorScheme.error)
+                    }
+
+                    Surface(
+                        shape = segmentedItemShape(1, 2),
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                Icons.Rounded.Key,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Spacer(Modifier.width(14.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = if (hasStoredPassword) "Пароль сохранён" else "Пароль не сохранён",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Text(
+                                    text = if (hasStoredPassword) {
+                                        "Сессия продлевается автоматически"
+                                    } else {
+                                        "После истечения токена потребуется вход"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (hasStoredPassword) {
+                                TextButton(onClick = { confirmForgetPassword = true }) {
+                                    Text("Забыть", color = MaterialTheme.colorScheme.error)
+                                }
                             }
                         }
                     }
@@ -294,38 +400,40 @@ fun SettingsScreen(
                 }
             }
 
-            Spacer(Modifier.height(24.dp))
-            SectionHeader("Видеопоток по умолчанию")
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerLow,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(14.dp),
-                    horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+            if (nodeState == null) {
+                Spacer(Modifier.height(24.dp))
+                SectionHeader("Видеопоток по умолчанию")
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    FilledTonalToggleButton(
-                        checked = quality == StreamQuality.HD,
-                        onCheckedChange = { if (it) onQuality(StreamQuality.HD) },
-                        shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
-                        modifier = Modifier.weight(1f),
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
                     ) {
-                        Icon(Icons.Rounded.Hd, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Основной", maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    FilledTonalToggleButton(
-                        checked = quality == StreamQuality.SD,
-                        onCheckedChange = { if (it) onQuality(StreamQuality.SD) },
-                        shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(Icons.Rounded.Sd, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Экономный", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        FilledTonalToggleButton(
+                            checked = quality == StreamQuality.HD,
+                            onCheckedChange = { if (it) onQuality(StreamQuality.HD) },
+                            shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.Hd, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Основной", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        FilledTonalToggleButton(
+                            checked = quality == StreamQuality.SD,
+                            onCheckedChange = { if (it) onQuality(StreamQuality.SD) },
+                            shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.Sd, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Экономный", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -495,7 +603,7 @@ fun SettingsScreen(
                 ) {
                     Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null)
                     Text(
-                        text = "Выйти из аккаунта",
+                        text = if (nodeState != null) "Отключиться от сервера" else "Выйти из аккаунта",
                         style = MaterialTheme.typography.titleSmall,
                     )
                 }
@@ -587,7 +695,7 @@ fun SettingsScreen(
     if (confirmSignOut) {
         AlertDialog(
             onDismissRequest = { confirmSignOut = false },
-            title = { Text("Выйти из аккаунта?") },
+            title = { Text(if (nodeState != null) "Отключиться от сервера?" else "Выйти из аккаунта?") },
             text = {
                 Text("Токены доступа и кэшированный список камер будут удалены с этого устройства.")
             },

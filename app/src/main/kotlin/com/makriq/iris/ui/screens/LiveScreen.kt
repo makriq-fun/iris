@@ -40,12 +40,14 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.ControlCamera
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
@@ -66,6 +68,7 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -103,11 +106,11 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import com.makriq.iris.media.ArchiveItem
 import com.makriq.iris.media.PlayPhase
 import com.makriq.iris.media.PlaybackState
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.rps.PtzDirection
-import com.makriq.iris.protocol.rps.RecordingEntry
 import com.makriq.iris.protocol.rps.StreamQuality
 import com.makriq.iris.ui.ArchiveUiState
 import com.makriq.iris.ui.components.LiveBadge
@@ -124,13 +127,18 @@ private enum class LensViewMode(val label: String) {
 @Composable
 fun LiveScreen(
     device: CameraDevice,
+    isNodeMode: Boolean,
     state: PlaybackState,
     archiveState: ArchiveUiState,
     onBack: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
     onQuality: (StreamQuality) -> Unit,
     onToggleAudio: () -> Unit,
+    onTogglePlayPause: () -> Unit,
+    onSeekTo: (Long) -> Unit,
     onSaveSnapshot: suspend (Bitmap) -> Boolean,
+    onSaveNodeRecording: suspend (ArchiveItem) -> Boolean,
+    onSaveCurrentNodeRecording: suspend () -> Boolean,
     onUpdateThumbnail: (Bitmap) -> Unit,
     onPtz: (PtzDirection, Boolean) -> Unit,
     onRetry: () -> Unit,
@@ -138,7 +146,7 @@ fun LiveScreen(
     onOpenArchive: () -> Unit,
     onCloseArchive: () -> Unit,
     onSelectArchiveDay: (LocalDate) -> Unit,
-    onPlayRecording: (RecordingEntry) -> Unit,
+    onPlayArchive: (ArchiveItem) -> Unit,
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -466,6 +474,7 @@ fun LiveScreen(
                 ) {
                     VideoViewportContainer(
                         state = state,
+                        isNodeMode = isNodeMode,
                         isFullscreen = false,
                         onTap = {},
                         onDoubleTap = {
@@ -520,6 +529,28 @@ fun LiveScreen(
                     }
                 }
 
+                AnimatedVisibility(
+                    visible = state.isSeekable && !state.isLive && state.durationMs > 0L,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically(),
+                ) {
+                    NodeSeekBar(
+                        positionMs = state.positionMs,
+                        durationMs = state.durationMs,
+                        isPaused = state.isMediaPaused,
+                        onTogglePlayPause = onTogglePlayPause,
+                        onSeekTo = onSeekTo,
+                        onDownload = {
+                            scope.launch {
+                                val ok = onSaveCurrentNodeRecording()
+                                snackbar.showSnackbar(
+                                    if (ok) "Видео сохранено в Movies/Iris" else "Не удалось сохранить видео",
+                                )
+                            }
+                        },
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -561,7 +592,15 @@ fun LiveScreen(
         ArchiveBottomSheet(
             state = archiveState,
             onSelectDay = onSelectArchiveDay,
-            onPlay = onPlayRecording,
+            onPlay = onPlayArchive,
+            onDownload = { item ->
+                scope.launch {
+                    val ok = onSaveNodeRecording(item)
+                    snackbar.showSnackbar(
+                        if (ok) "Видео сохранено в Movies/Iris" else "Не удалось сохранить видео",
+                    )
+                }
+            },
             onRetry = { onSelectArchiveDay(archiveState.day) },
             onDismiss = onCloseArchive,
         )
@@ -590,6 +629,7 @@ private fun applyLensTransform(tv: TextureView, mode: LensViewMode) {
 @Composable
 private fun VideoViewportContainer(
     state: PlaybackState,
+    isNodeMode: Boolean = false,
     isFullscreen: Boolean,
     onTap: () -> Unit,
     onDoubleTap: () -> Unit,
@@ -634,26 +674,34 @@ private fun VideoViewportContainer(
             )
 
             if (!isFullscreen) {
-                Surface(
-                    shape = CircleShape,
-                    color = Color.Black.copy(alpha = 0.52f),
-                    contentColor = Color.White,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(12.dp),
-                ) {
-                    Text(
-                        text = buildString {
-                            append("${state.fps} fps")
-                            if (state.kbps > 0) append(" · ${state.kbps} КБ/с")
-                            state.resolution?.let { append(" · $it") }
-                        },
-                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                    )
+                val telemetryText = buildString {
+                    if (state.fps > 0 || !state.isSeekable) {
+                        append("${state.fps} fps")
+                        if (state.kbps > 0) append(" · ${state.kbps} КБ/с")
+                    }
+                    state.resolution?.let {
+                        if (isNotEmpty()) append(" · ")
+                        append(it)
+                    }
+                }
+                if (telemetryText.isNotEmpty()) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.52f),
+                        contentColor = Color.White,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            text = telemetryText,
+                            style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                        )
+                    }
                 }
 
-                if (state.isLive) {
+                if (state.isLive && !isNodeMode) {
                     Surface(
                         shape = CircleShape,
                         color = Color.Black.copy(alpha = 0.56f),
@@ -941,4 +989,77 @@ private fun PtzDirectionKey(
             Icon(icon, contentDescription = direction.name, modifier = Modifier.size(28.dp))
         }
     }
+}
+
+@Composable
+private fun NodeSeekBar(
+    positionMs: Long,
+    durationMs: Long,
+    isPaused: Boolean,
+    onTogglePlayPause: () -> Unit,
+    onSeekTo: (Long) -> Unit,
+    onDownload: () -> Unit,
+) {
+    val safeDuration = durationMs.coerceAtLeast(1L)
+    var draggingValue by remember { mutableStateOf<Float?>(null) }
+    val sliderFraction = draggingValue ?: (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
+    val shownPosMs = draggingValue?.let { (it * safeDuration).toLong() } ?: positionMs
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onTogglePlayPause) {
+                Icon(
+                    imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                    contentDescription = if (isPaused) "Воспроизвести" else "Пауза",
+                )
+            }
+            Text(
+                text = formatPlaybackMs(shownPosMs),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Slider(
+                value = sliderFraction,
+                onValueChange = { draggingValue = it },
+                onValueChangeFinished = {
+                    val target = draggingValue?.let { (it * safeDuration).toLong() }
+                    draggingValue = null
+                    if (target != null) onSeekTo(target)
+                },
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 8.dp),
+            )
+            Text(
+                text = formatPlaybackMs(safeDuration),
+                style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            IconButton(onClick = onDownload) {
+                Icon(
+                    imageVector = Icons.Rounded.Download,
+                    contentDescription = "Сохранить видео",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+private fun formatPlaybackMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val mins = totalSec / 60L
+    val secs = totalSec % 60L
+    return "%d:%02d".format(mins, secs)
 }

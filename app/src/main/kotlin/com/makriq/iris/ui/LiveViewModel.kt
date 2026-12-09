@@ -10,11 +10,11 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import com.makriq.iris.core.AppError
 import com.makriq.iris.core.toAppError
 import com.makriq.iris.data.AppContainer
+import com.makriq.iris.media.ArchiveItem
 import com.makriq.iris.media.LivePlayer
 import com.makriq.iris.media.PlaybackState
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.rps.PtzDirection
-import com.makriq.iris.protocol.rps.RecordingEntry
 import com.makriq.iris.protocol.rps.StreamQuality
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -26,16 +26,16 @@ import java.time.LocalDate
 
 data class ArchiveUiState(
     val open: Boolean = false,
+    val isNodeArchive: Boolean = false,
     val day: LocalDate = LocalDate.now(),
-    val recordings: List<RecordingEntry> = emptyList(),
+    val recordings: List<ArchiveItem> = emptyList(),
     val loading: Boolean = false,
+    val downloadingId: String? = null,
     val error: AppError? = null,
 )
 
 /**
  * ViewModel scoped to the Live destination.
- * Owns [LivePlayer] cleanly outside Composition, handles lifecycle pause/resume,
- * archive queries (reusing active control session), and snapshot/thumbnail persistence.
  */
 class LiveViewModel(
     context: Context,
@@ -44,11 +44,14 @@ class LiveViewModel(
 ) : ViewModel() {
 
     val device: CameraDevice? get() = container.account.camera(serial)
+    val isNodeMode: Boolean get() = container.account.currentNodeClient != null
 
     private val player = LivePlayer(context.applicationContext, container, viewModelScope)
     val playbackState: StateFlow<PlaybackState> = player.state
 
-    private val _archiveState = MutableStateFlow(ArchiveUiState())
+    private val _archiveState = MutableStateFlow(
+        ArchiveUiState(isNodeArchive = isNodeMode),
+    )
     val archiveState: StateFlow<ArchiveUiState> = _archiveState.asStateFlow()
 
     private var archiveJob: Job? = null
@@ -60,6 +63,8 @@ class LiveViewModel(
     fun attachSurface(surface: Surface?) = player.attachSurface(surface)
     fun setQuality(quality: StreamQuality) = player.setQuality(quality)
     fun toggleAudio() = player.toggleAudio()
+    fun togglePlayPause() = player.togglePlayPause()
+    fun seekTo(positionMs: Long) = player.seekTo(positionMs)
     fun retry() = player.retry()
     fun returnToLive() = player.returnToLive()
     fun ptz(direction: PtzDirection, pressed: Boolean) = player.ptz(direction, pressed)
@@ -67,7 +72,7 @@ class LiveViewModel(
     fun onForeground() = player.onForeground()
 
     fun openArchive() {
-        _archiveState.update { it.copy(open = true) }
+        _archiveState.update { it.copy(open = true, isNodeArchive = isNodeMode) }
         loadArchiveForDay(_archiveState.value.day)
     }
 
@@ -81,9 +86,31 @@ class LiveViewModel(
         loadArchiveForDay(day)
     }
 
-    fun playRecording(entry: RecordingEntry) {
+    fun playArchive(item: ArchiveItem) {
         closeArchive()
-        player.playRecording(entry)
+        player.playArchive(item)
+    }
+
+    suspend fun saveNodeRecording(item: ArchiveItem): Boolean {
+        val node = container.account.currentNodeClient ?: return false
+        val id = item.nodeRecordingId ?: return false
+        _archiveState.update { it.copy(downloadingId = id) }
+        return try {
+            val fileName = item.entry.fileName.ifBlank { "iris_${id}.mp4" }
+            val uri = container.snapshots.saveVideoToGallery(fileName) { out ->
+                node.downloadRecordingToStream(id, out)
+            }
+            uri != null
+        } finally {
+            _archiveState.update { it.copy(downloadingId = null) }
+        }
+    }
+
+    suspend fun saveCurrentNodeRecording(): Boolean {
+        val st = playbackState.value
+        val id = st.nodeRecordingId ?: return false
+        val entry = st.recording ?: return false
+        return saveNodeRecording(ArchiveItem(entry = entry, nodeRecordingId = id))
     }
 
     suspend fun saveSnapshot(bitmap: Bitmap): Boolean {

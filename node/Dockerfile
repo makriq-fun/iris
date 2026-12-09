@@ -1,0 +1,30 @@
+# syntax=docker/dockerfile:1
+
+FROM eclipse-temurin:21-jdk-alpine AS builder
+WORKDIR /src
+
+COPY gradlew settings.gradle.kts build.gradle.kts gradle.properties ./
+COPY gradle ./gradle
+COPY protocol ./protocol
+COPY node ./node
+
+RUN chmod +x ./gradlew \
+    && ./gradlew :node:installDist -PskipApp=true --no-daemon
+
+FROM eclipse-temurin:21-jre-alpine
+RUN apk add --no-cache ffmpeg tzdata
+
+WORKDIR /opt/iris-node
+COPY --from=builder /src/node/build/install/iris-node /opt/iris-node
+
+ENV IRIS_CONFIG=/config/config.json \
+    IRIS_DATA_DIR=/data
+
+VOLUME ["/config", "/data"]
+EXPOSE 8443
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
+    CMD wget -qO- --no-check-certificate https://127.0.0.1:8443/health || wget -qO- http://127.0.0.1:8443/health || exit 1
+
+ENTRYPOINT ["/opt/iris-node/bin/iris-node"]
+CMD ["serve", "--config", "/config/config.json"]

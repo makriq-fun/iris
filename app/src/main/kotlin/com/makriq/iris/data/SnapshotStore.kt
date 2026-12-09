@@ -15,6 +15,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 
 /**
  * Saves full-resolution snapshots into `Pictures/Iris` in the system gallery
@@ -87,6 +88,69 @@ class SnapshotStore(private val context: Context) {
                 Uri.fromFile(file)
             }
         }
+
+    suspend fun savePreviewThumbnailBytes(serial: String, jpegBytes: ByteArray) =
+        withContext(Dispatchers.IO) {
+            if (jpegBytes.isEmpty()) return@withContext
+            val target = thumbnailFile(serial)
+            val tmp = File(thumbDir, "${sanitize(serial)}.tmp")
+            runCatching {
+                tmp.writeBytes(jpegBytes)
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(jpegBytes)
+                    runCatching { tmp.delete() }
+                }
+                _thumbVersions.update { it + (serial to System.currentTimeMillis()) }
+            }
+        }
+
+    suspend fun saveVideoToGallery(
+        fileName: String,
+        writer: suspend (OutputStream) -> Boolean,
+    ): Uri? = withContext(Dispatchers.IO) {
+        val safeName = fileName.ifBlank { "iris_${System.currentTimeMillis()}.mp4" }
+            .let { if (it.endsWith(".mp4", ignoreCase = true)) it else "$it.mp4" }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, safeName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(
+                    MediaStore.Video.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_MOVIES + File.separator + "Iris",
+                )
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return@withContext null
+            val ok = runCatching {
+                val written = resolver.openOutputStream(uri)?.use { out -> writer(out) } ?: false
+                check(written)
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }.isSuccess
+            if (!ok) {
+                runCatching { resolver.delete(uri, null, null) }
+                return@withContext null
+            }
+            uri
+        } else {
+            val dir = File(
+                context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
+                "Iris",
+            ).apply { mkdirs() }
+            val file = File(dir, safeName)
+            val ok = runCatching {
+                FileOutputStream(file).use { out -> writer(out) }
+            }.getOrDefault(false)
+            if (!ok) {
+                runCatching { file.delete() }
+                return@withContext null
+            }
+            Uri.fromFile(file)
+        }
+    }
 
     private fun scaleDown(source: Bitmap, maxDim: Int): Bitmap {
         val maxSide = maxOf(source.width, source.height)

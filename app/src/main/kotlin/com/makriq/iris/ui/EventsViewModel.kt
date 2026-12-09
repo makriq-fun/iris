@@ -9,6 +9,7 @@ import com.makriq.iris.core.AppError
 import com.makriq.iris.core.toAppError
 import com.makriq.iris.data.AccountState
 import com.makriq.iris.data.AppContainer
+import com.makriq.iris.protocol.alarm.AlarmClient
 import com.makriq.iris.protocol.alarm.AlarmEvent
 import com.makriq.iris.protocol.alarm.EventKind
 import com.makriq.iris.protocol.ams.ServiceCode
@@ -33,9 +34,7 @@ data class EventsUiState(
 }
 
 /**
- * Dedicated ViewModel for the Events feed.
- * Cancels stale in-flight fetches on camera switch, never double-fetches,
- * automatically refreshes expired `pms` authcodes, and surfaces real errors.
+ * Dedicated ViewModel for the Events feed (supports both Direct iCSee PMS and Iris Node).
  */
 class EventsViewModel(private val container: AppContainer) : ViewModel() {
 
@@ -61,7 +60,11 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun refresh() {
         val serial = _uiState.value.selectedSerial
-            ?: (container.account.state.value as? AccountState.SignedIn)?.devices?.firstOrNull()?.serial
+            ?: when (val st = container.account.state.value) {
+                is AccountState.SignedIn -> st.devices.firstOrNull()?.serial
+                is AccountState.NodeSignedIn -> st.devices.firstOrNull()?.serial
+                else -> null
+            }
             ?: return
         loadEvents(serial = serial, isRefresh = true)
     }
@@ -80,19 +83,41 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
                 )
             }
             val result = runCatching {
-                val fresh = container.account.ensureFreshDevice(serial, force = isRefresh)
-                    ?: error("Камера не найдена")
-                val pms = fresh.code(ServiceCode.PMS)
-                    ?: error("У камеры отсутствует код сервиса событий")
-                val now = LocalDateTime.now()
-                container.alarm.query(
-                    serial = fresh.serial,
-                    pmsCode = pms,
-                    ownerId = fresh.ownerId,
-                    from = now.minusDays(7),
-                    to = now,
-                    pageSize = 60,
-                )
+                val node = container.account.currentNodeClient
+                if (node != null) {
+                    node.fetchEvents(serial = serial, limit = 80).map { dto ->
+                        val kind = runCatching { EventKind.valueOf(dto.kind.uppercase()) }
+                            .getOrElse { AlarmClient.classify(dto.rawEvent) }
+                        val parsedTime = runCatching {
+                            LocalDateTime.parse(dto.timeText, AlarmClient.TIME_FORMAT)
+                        }.getOrNull()
+                        AlarmEvent(
+                            id = dto.id,
+                            timeText = dto.timeText,
+                            time = parsedTime,
+                            kind = kind,
+                            rawEvent = dto.rawEvent,
+                            channel = dto.channel,
+                            imageUrl = if (dto.hasImage) node.eventImageUrl(dto.imagePath) else "",
+                            deviceUt = 0L,
+                            deviceTz = "",
+                        )
+                    }
+                } else {
+                    val fresh = container.account.ensureFreshDevice(serial, force = isRefresh)
+                        ?: error("Камера не найдена")
+                    val pms = fresh.code(ServiceCode.PMS)
+                        ?: error("У камеры отсутствует код сервиса событий")
+                    val now = LocalDateTime.now()
+                    container.alarm.query(
+                        serial = fresh.serial,
+                        pmsCode = pms,
+                        ownerId = fresh.ownerId,
+                        from = now.minusDays(7),
+                        to = now,
+                        pageSize = 60,
+                    )
+                }
             }
             result.fold(
                 onSuccess = { list ->

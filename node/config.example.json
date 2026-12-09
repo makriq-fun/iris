@@ -1,0 +1,48 @@
+{
+  "listenHost": "0.0.0.0",
+  "listenPort": 8443,
+  "publicUrl": "https://YOUR_VPS_IP:8443",
+  "tls": {
+    "enabled": true,
+    "keystorePath": "/data/tls/node.p12",
+    "keystorePassword": "iris-node-tls",
+    "sanHosts": ["YOUR_VPS_IP"]
+  },
+  "icsee": {
+    "login": "user@example.com",
+    "password": "your-icsee-password",
+    "region": "auto"
+  },
+  "storage": {
+    "dir": "/data",
+    "maxGb": 40.0,
+    "retentionDays": 14,
+    "segmentMinutes": 5,
+    "ffmpegBin": "ffmpeg"
+  },
+  "recording": {
+    "mode": "motion",
+    "quality": "HD",
+    "syncEvents": true,
+    "eventPollIntervalSeconds": 5,
+    "sdSyncIntervalMinutes": 10,
+    "motion": {
+      "eventKinds": [
+        "HUMAN",
+        "MOTION",
+        "VEHICLE",
+        "DOORBELL",
+        "PET",
+        "LINE_CROSS",
+        "AREA_INTRUSION",
+        "FACE"
+      ],
+      "preBufferSeconds": 12,
+      "postBufferSeconds": 20,
+      "keepStreamAlive": true,
+      "maxClipSeconds": 300
+    },
+    "cameras": [],
+    "overrides": {}
+  }
+}

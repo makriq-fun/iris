@@ -1,0 +1,187 @@
+package com.makriq.iris.node
+
+import com.makriq.iris.protocol.alarm.AlarmClient
+import com.makriq.iris.protocol.ams.AccountSession
+import com.makriq.iris.protocol.ams.AmsApi
+import com.makriq.iris.protocol.ams.AmsClient
+import com.makriq.iris.protocol.ams.AmsRegions
+import com.makriq.iris.protocol.ams.CameraDevice
+import com.makriq.iris.protocol.ams.LoginOutcome
+import com.makriq.iris.protocol.buildClientToken
+import com.makriq.iris.protocol.node.NodeCameraDto
+import com.makriq.iris.protocol.rps.PtzDirection
+import com.makriq.iris.protocol.status.AgentClient
+import com.makriq.iris.protocol.status.StatusClient
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import okhttp3.OkHttpClient
+import org.slf4j.LoggerFactory
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+
+/**
+ * Coordinates iCSee account authentication, periodic authcode refresh,
+ * and one [CameraWorker] per enabled camera.
+ */
+class CameraHub(
+    private val config: NodeConfig,
+    private val db: NodeDatabase,
+    private val ams: AmsApi = AmsClient(),
+    private val httpClient: OkHttpClient = AmsClient.defaultHttpClient(),
+) {
+    private val log = LoggerFactory.getLogger(CameraHub::class.java)
+    private val statusClient = StatusClient(http = httpClient)
+    private val agentClient = AgentClient()
+    private val alarmClient = AlarmClient(http = httpClient)
+    private val muxer = Mp4Muxer(File(config.storage.dir), config.storage.ffmpegBin)
+    private val clientToken = buildClientToken("n_")
+
+    private val authMutex = Mutex()
+    private var session: AccountSession? = null
+    private var devicesBySerial = ConcurrentHashMap<String, CameraDevice>()
+    private var devicesFetchedAtMs: Long = 0L
+
+    private val workers = ConcurrentHashMap<String, CameraWorker>()
+    private var refreshJob: Job? = null
+    private var hubScope: CoroutineScope? = null
+
+    fun start(scope: CoroutineScope) {
+        hubScope = scope
+        if (config.icsee.login.isBlank() || config.icsee.password.isBlank()) {
+            log.warn("iCSee credentials are empty in config; running API without camera workers")
+            return
+        }
+        refreshJob = scope.launch(Dispatchers.IO) {
+            var retryDelayMs = 5_000L
+            while (isActive) {
+                val ok = try {
+                    refreshAccountAndWorkers(forceLogin = session == null)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (err: Throwable) {
+                    log.error("Account sync error: {}", err.message)
+                    false
+                }
+                if (ok) {
+                    retryDelayMs = 5_000L
+                    delay(REFRESH_INTERVAL_MS)
+                } else {
+                    log.warn("Retrying iCSee account sync in {} ms", retryDelayMs)
+                    delay(retryDelayMs)
+                    retryDelayMs = (retryDelayMs * 2).coerceAtMost(120_000L)
+                }
+            }
+        }
+    }
+
+    fun stop() {
+        refreshJob?.cancel()
+        workers.values.forEach { it.stop() }
+        workers.clear()
+    }
+
+    fun listCameras(): List<NodeCameraDto> =
+        workers.values
+            .map { it.statusDto() }
+            .sortedBy { it.name.lowercase() }
+
+    fun worker(serial: String): CameraWorker? = workers[serial]
+
+    fun cameraCount(): Int = workers.size
+
+    fun sendPtz(serial: String, direction: PtzDirection, step: Int, start: Boolean): Boolean =
+        workers[serial]?.sendPtz(direction, step, start) ?: false
+
+    fun previewFile(serial: String): File? =
+        workers[serial]?.previewFile()?.takeIf { it.exists() && it.length() > 0L }
+
+    suspend fun ensureFreshDevice(serial: String, force: Boolean): CameraDevice? {
+        val now = System.currentTimeMillis()
+        if (force || now - devicesFetchedAtMs > CODES_TTL_MS || session == null) {
+            refreshAccountAndWorkers(forceLogin = session?.isExpired(now / 1000) == true)
+        }
+        return devicesBySerial[serial]
+    }
+
+    private suspend fun refreshAccountAndWorkers(forceLogin: Boolean): Boolean = authMutex.withLock {
+        val nowSec = System.currentTimeMillis() / 1000
+        val needsLogin = forceLogin ||
+            session == null ||
+            (session!!.expiresAtEpochSeconds > 0 && session!!.expiresAtEpochSeconds - nowSec < SESSION_RENEW_WINDOW_SEC)
+
+        if (needsLogin) {
+            val regions = if (config.icsee.region.equals("auto", ignoreCase = true) || config.icsee.region.isBlank()) {
+                AmsRegions.all
+            } else {
+                listOfNotNull(AmsRegions.byId(config.icsee.region)).ifEmpty { AmsRegions.all }
+            }
+            val iso = if (config.icsee.region.equals("auto", ignoreCase = true)) "" else regions.first().defaultIso
+            when (val outcome = ams.login(config.icsee.login, config.icsee.password, iso, regions)) {
+                is LoginOutcome.Success -> {
+                    session = outcome.session
+                    log.info("Signed in to iCSee (region={})", outcome.session.regionId)
+                }
+                is LoginOutcome.Rejected -> {
+                    log.error("iCSee login rejected (code={}): {}", outcome.code, outcome.message)
+                    return false
+                }
+                is LoginOutcome.UnknownAccount -> {
+                    log.error("iCSee account not found in configured regions")
+                    return false
+                }
+                is LoginOutcome.Failed -> {
+                    log.warn("iCSee login transport failure: {}", outcome.reason)
+                    return false
+                }
+            }
+        }
+
+        val activeSession = session ?: return false
+        val fetched = runCatching { ams.devices(activeSession) }.getOrElse { err ->
+            log.warn("Failed to fetch iCSee devices: {}", err.message)
+            session = null // force re-login next attempt
+            return false
+        }
+        devicesFetchedAtMs = System.currentTimeMillis()
+        val eligible = fetched.filter { config.recording.includesCamera(it.serial) }
+        log.info("Loaded {} cameras from iCSee ({} enabled in config)", fetched.size, eligible.size)
+
+        val scope = hubScope ?: return true
+        for (cam in eligible) {
+            devicesBySerial[cam.serial] = cam
+            val existing = workers[cam.serial]
+            if (existing != null) {
+                existing.device = cam
+            } else {
+                val worker = CameraWorker(
+                    device = cam,
+                    config = config,
+                    db = db,
+                    muxer = muxer,
+                    statusClient = statusClient,
+                    agentClient = agentClient,
+                    alarmClient = alarmClient,
+                    httpClient = httpClient,
+                    clientToken = clientToken,
+                    ensureFreshDevice = { s, f -> ensureFreshDevice(s, f) },
+                )
+                workers[cam.serial] = worker
+                worker.start(scope)
+            }
+        }
+        return true
+    }
+
+    private companion object {
+        const val CODES_TTL_MS = 4L * 60 * 60 * 1_000
+        const val REFRESH_INTERVAL_MS = 3L * 60 * 60 * 1_000
+        const val SESSION_RENEW_WINDOW_SEC = 24L * 60 * 60
+    }
+}

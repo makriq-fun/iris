@@ -1,10 +1,12 @@
 package com.makriq.iris.core
 
+import com.makriq.iris.data.NodeHttpException
 import com.makriq.iris.protocol.IrisProtocolException
 import com.makriq.iris.protocol.IrisProtocolException.Stage
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
+import javax.net.ssl.SSLHandshakeException
 
 data class AppError(
     val title: String,
@@ -17,6 +19,31 @@ fun Throwable.toAppError(): AppError {
     val technical = message ?: javaClass.simpleName
     return when (this) {
         is IrisProtocolException -> fromProtocol(stage, reason, technical)
+        is NodeHttpException -> when (statusCode) {
+            401, 403 -> AppError(
+                title = "Доступ отклонён",
+                detail = "Токен доступа недействителен или был отозван на сервере Iris Node.",
+                retryable = false,
+                technical = technical,
+            )
+            404 -> AppError(
+                title = "Не найдено на сервере",
+                detail = "Запрошенная запись или камера недоступна на сервере Iris Node.",
+                retryable = false,
+                technical = technical,
+            )
+            else -> AppError(
+                title = "Ошибка сервера Iris Node",
+                detail = "Сервер вернул код $statusCode. Попробуйте повторить позже.",
+                technical = technical,
+            )
+        }
+        is SSLHandshakeException -> AppError(
+            title = "Ошибка TLS-сертификата",
+            detail = "Отпечаток сертификата сервера не совпадает или сертификат не доверенный.",
+            retryable = false,
+            technical = technical,
+        )
         is UnknownHostException -> AppError(
             title = "Нет сети",
             detail = "Проверьте подключение к интернету и попробуйте снова.",

@@ -1,11 +1,23 @@
 package com.makriq.iris.media
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.makriq.iris.core.AppError
 import com.makriq.iris.core.toAppError
 import com.makriq.iris.data.AppContainer
+import com.makriq.iris.data.NodeClient
 import com.makriq.iris.protocol.CameraConnection
 import com.makriq.iris.protocol.StreamEndReason
 import com.makriq.iris.protocol.ams.CameraDevice
@@ -13,6 +25,7 @@ import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.rps.RecordingEntry
 import com.makriq.iris.protocol.rps.StreamQuality
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,6 +40,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import okhttp3.WebSocket
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicLong
 
@@ -50,26 +65,41 @@ data class PlaybackState(
     val audioOn: Boolean = true,
     val ptzActive: PtzDirection? = null,
     val recording: RecordingEntry? = null,
+    val nodeRecordingId: String? = null,
+    val isSeekable: Boolean = false,
+    val isMediaPaused: Boolean = false,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
 ) {
     val isLive: Boolean get() = recording == null
+}
+
+data class ArchiveItem(
+    val entry: RecordingEntry,
+    val nodeRecordingId: String? = null,
+    val triggerKind: String? = null,
+    val sizeBytes: Long = 0L,
+) {
+    val isNodeRecording: Boolean get() = nodeRecordingId != null
 }
 
 private data class PtzCommand(val direction: PtzDirection, val start: Boolean)
 
 /**
- * Lifecycle-aware camera stream controller.
- *
- * Guarantees serialized start/stop transitions (no concurrent old+new decoders),
- * ordered PTZ execution via a dedicated [Channel], automatic authcode refresh on
- * stale sessions, true instantaneous KB/s telemetry, and clean Live <-> Archive switching.
+ * Lifecycle-aware camera stream controller supporting both:
+ * - Direct iCSee 6611 TCP streams & SD card playback
+ * - Iris Node WebSocket live restreams (reusing [HevcDecoder] & [AudioSink])
+ *   and HTTP-Range MP4 archive playback via Media3 [ExoPlayer].
  */
 class LivePlayer(
-    context: Context,
+    private val context: Context,
     private val container: AppContainer,
     private val scope: CoroutineScope,
 ) {
     private val _state = MutableStateFlow(PlaybackState())
     val state: StateFlow<PlaybackState> = _state.asStateFlow()
+
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private val decoder = HevcDecoder(
         onSizeChanged = { size ->
@@ -95,11 +125,21 @@ class LivePlayer(
 
     private var serial: String? = null
     private var desiredQuality: StreamQuality = container.settings.quality.value
-    private var desiredRecording: RecordingEntry? = null
+    private var desiredArchive: ArchiveItem? = null
     private var isForegroundPaused = false
 
     @Volatile
+    private var currentSurface: Surface? = null
+
+    @Volatile
     private var activeConnection: CameraConnection? = null
+
+    @Volatile
+    private var activeWebSocket: WebSocket? = null
+
+    @Volatile
+    private var exoPlayer: ExoPlayer? = null
+
     private var streamJob: Job? = null
     private var tickerJob: Job? = null
 
@@ -107,46 +147,57 @@ class LivePlayer(
     private val byteCounter = AtomicLong(0)
 
     init {
-        // Dedicated sequential PTZ consumer so "stop" can never overtake "start".
         scope.launch(Dispatchers.IO) {
             for (cmd in ptzChannel) {
+                val targetSerial = serial ?: continue
+                val node = container.account.currentNodeClient
                 runCatching {
-                    activeConnection?.ptz(cmd.direction, PTZ_STEP, cmd.start)
+                    if (node != null) {
+                        node.sendPtz(targetSerial, cmd.direction, PTZ_STEP, cmd.start)
+                    } else {
+                        activeConnection?.ptz(cmd.direction, PTZ_STEP, cmd.start)
+                    }
                 }.onFailure { Log.w(TAG, "PTZ command failed: $cmd", it) }
             }
         }
     }
 
     fun attachSurface(surface: Surface?) {
-        if (surface == null) decoder.detach() else decoder.attach(surface)
+        currentSurface = surface
+        val exo = exoPlayer
+        if (exo != null) {
+            mainHandler.post { exo.setVideoSurface(surface) }
+        } else {
+            if (surface == null) decoder.detach() else decoder.attach(surface)
+        }
     }
 
     fun open(serial: String, quality: StreamQuality) {
         this.serial = serial
         this.desiredQuality = quality
-        this.desiredRecording = null
+        this.desiredArchive = null
         this.isForegroundPaused = false
         restartStream()
     }
 
-    fun playRecording(recording: RecordingEntry) {
-        this.desiredRecording = recording
+    fun playArchive(item: ArchiveItem) {
+        this.desiredArchive = item
         this.isForegroundPaused = false
         restartStream()
     }
 
     fun returnToLive() {
-        if (desiredRecording == null && _state.value.phase is PlayPhase.Streaming) return
-        this.desiredRecording = null
+        if (desiredArchive == null && _state.value.phase is PlayPhase.Streaming) return
+        this.desiredArchive = null
         this.isForegroundPaused = false
         restartStream()
     }
 
     fun setQuality(quality: StreamQuality) {
-        if (quality == desiredQuality && desiredRecording == null && _state.value.phase is PlayPhase.Streaming) return
+        if (quality == desiredQuality && desiredArchive == null && _state.value.phase is PlayPhase.Streaming) return
         container.settings.setQuality(quality)
         desiredQuality = quality
-        desiredRecording = null
+        desiredArchive = null
         restartStream()
     }
 
@@ -157,7 +208,34 @@ class LivePlayer(
 
     fun toggleAudio() {
         audio.isMuted = !audio.isMuted
-        _state.update { it.copy(audioOn = !audio.isMuted) }
+        val muted = audio.isMuted
+        exoPlayer?.let { exo ->
+            mainHandler.post { exo.volume = if (muted) 0f else 1f }
+        }
+        _state.update { it.copy(audioOn = !muted) }
+    }
+
+    fun togglePlayPause() {
+        val exo = exoPlayer ?: return
+        mainHandler.post {
+            if (exo.isPlaying) {
+                exo.pause()
+                _state.update { it.copy(isMediaPaused = true) }
+            } else {
+                if (exo.playbackState == Player.STATE_ENDED) {
+                    exo.seekTo(0L)
+                }
+                exo.play()
+                _state.update { it.copy(isMediaPaused = false, phase = PlayPhase.Streaming) }
+            }
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val exo = exoPlayer ?: return
+        val clamped = positionMs.coerceAtLeast(0L)
+        _state.update { it.copy(positionMs = clamped) }
+        mainHandler.post { exo.seekTo(clamped) }
     }
 
     fun ptz(direction: PtzDirection, pressed: Boolean) {
@@ -165,7 +243,6 @@ class LivePlayer(
         ptzChannel.trySend(PtzCommand(direction, pressed))
     }
 
-    /** Stops network & decoding when the app goes to background. */
     fun onBackground() {
         if (isForegroundPaused) return
         isForegroundPaused = true
@@ -177,21 +254,40 @@ class LivePlayer(
         }
     }
 
-    /** Resumes automatically when returning to foreground. */
     fun onForeground() {
         if (!isForegroundPaused || serial == null) return
         isForegroundPaused = false
         restartStream()
     }
 
-    /** Loads SD recordings using the active connection if available (never swallows errors). */
-    suspend fun loadRecordings(day: LocalDate): Result<List<RecordingEntry>> {
+    suspend fun loadRecordings(day: LocalDate): Result<List<ArchiveItem>> {
         val targetSerial = serial ?: return Result.failure(IllegalStateException("Камера не выбрана"))
+        val node = container.account.currentNodeClient
+        if (node != null) {
+            return runCatching {
+                node.fetchRecordings(targetSerial, day).map { dto ->
+                    ArchiveItem(
+                        entry = RecordingEntry(
+                            fileName = dto.fileName.ifBlank { "${dto.id}.mp4" },
+                            startTime = dto.startTime,
+                            endTime = dto.endTime,
+                            durationSeconds = dto.durationSeconds,
+                            channel = 0,
+                            fileLength = dto.sizeBytes,
+                        ),
+                        nodeRecordingId = dto.id,
+                        triggerKind = dto.triggerKind,
+                        sizeBytes = dto.sizeBytes,
+                    )
+                }
+            }
+        }
+
         val from = day.atStartOfDay()
         val to = day.atTime(23, 59, 59)
         return runCatching {
             val active = activeConnection
-            if (active != null) {
+            val entries = if (active != null) {
                 active.queryRecordings(from, to)
             } else {
                 val fresh = container.account.ensureFreshDevice(targetSerial)
@@ -203,6 +299,7 @@ class LivePlayer(
                     clientToken = container.clientToken,
                 ).queryRecordings(from, to)
             }
+            entries.map { ArchiveItem(entry = it) }
         }
     }
 
@@ -220,19 +317,36 @@ class LivePlayer(
     private fun restartStream() {
         val targetSerial = serial ?: return
         val quality = desiredQuality
-        val recording = desiredRecording
+        val archive = desiredArchive
+        val node = container.account.currentNodeClient
         scope.launch {
             lifecycleMutex.withLock {
                 stopStreamLocked()
-                decoder.resetForNewStream()
+                val isNodeMp4 = node != null && archive?.nodeRecordingId != null
+                if (!isNodeMp4) {
+                    decoder.resetForNewStream()
+                    currentSurface?.let { decoder.attach(it) }
+                } else {
+                    decoder.detach()
+                }
                 _state.value = PlaybackState(
-                    phase = PlayPhase.Connecting(if (recording != null) "Подготовка записи" else "Подключение"),
+                    phase = PlayPhase.Connecting(if (archive != null) "Загрузка записи" else "Подключение"),
                     quality = quality,
                     audioOn = !audio.isMuted,
-                    recording = recording,
+                    recording = archive?.entry,
+                    nodeRecordingId = archive?.nodeRecordingId,
+                    isSeekable = isNodeMp4,
+                    durationMs = (archive?.entry?.durationSeconds ?: 0) * 1000L,
                 )
                 streamJob = scope.launch(Dispatchers.IO) {
-                    runSessionLoop(targetSerial, quality, recording)
+                    when {
+                        node != null && archive?.nodeRecordingId != null ->
+                            runNodeMp4Playback(node, archive.nodeRecordingId)
+                        node != null ->
+                            runNodeLiveLoop(node, targetSerial)
+                        else ->
+                            runDirectSessionLoop(targetSerial, quality, archive?.entry)
+                    }
                 }
             }
         }
@@ -241,14 +355,190 @@ class LivePlayer(
     private suspend fun stopStreamLocked() {
         tickerJob?.cancel()
         tickerJob = null
+        activeWebSocket?.cancel()
+        activeWebSocket = null
         activeConnection?.close()
         activeConnection = null
+        releaseExoPlayer()
         streamJob?.cancelAndJoin()
         streamJob = null
         audio.stop()
     }
 
-    private suspend fun runSessionLoop(
+    @OptIn(UnstableApi::class)
+    private suspend fun runNodeMp4Playback(node: NodeClient, recordingId: String) {
+        val url = node.recordingUrl(recordingId)
+        val finished = CompletableDeferred<Unit>()
+        withContext(Dispatchers.Main) {
+            val dataSourceFactory = OkHttpDataSource.Factory(node.http)
+            val player = ExoPlayer.Builder(context)
+                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+                .build()
+            exoPlayer = player
+            player.volume = if (audio.isMuted) 0f else 1f
+            currentSurface?.let { player.setVideoSurface(it) }
+
+            player.addListener(
+                object : Player.Listener {
+                    override fun onVideoSizeChanged(videoSize: VideoSize) {
+                        if (videoSize.width > 0 && videoSize.height > 0) {
+                            val aspect = videoSize.width.toFloat() / videoSize.height.toFloat()
+                            _state.update {
+                                it.copy(
+                                    resolution = "${videoSize.width}×${videoSize.height}",
+                                    videoAspect = aspect,
+                                    isDualLensVertical = videoSize.height > videoSize.width,
+                                )
+                            }
+                        }
+                    }
+
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        when (playbackState) {
+                            Player.STATE_READY -> {
+                                val dur = player.duration.takeIf { it > 0L } ?: _state.value.durationMs
+                                _state.update {
+                                    it.copy(
+                                        phase = PlayPhase.Streaming,
+                                        durationMs = dur,
+                                        isMediaPaused = !player.isPlaying,
+                                    )
+                                }
+                            }
+                            Player.STATE_ENDED -> {
+                                _state.update {
+                                    it.copy(
+                                        phase = PlayPhase.PlaybackFinished,
+                                        isMediaPaused = true,
+                                        positionMs = it.durationMs,
+                                    )
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        val cause = error.cause ?: error
+                        _state.update {
+                            it.copy(
+                                phase = PlayPhase.Failed(
+                                    AppError(
+                                        title = "Не удалось воспроизвести запись",
+                                        detail = cause.message ?: "Ошибка загрузки видео с сервера Iris Node.",
+                                        technical = error.errorCodeName,
+                                    ),
+                                ),
+                            )
+                        }
+                        finished.complete(Unit)
+                    }
+                },
+            )
+            player.setMediaItem(MediaItem.fromUri(url))
+            player.prepare()
+            player.play()
+        }
+
+        // Track ExoPlayer playback position smoothly.
+        tickerJob?.cancel()
+        tickerJob = scope.launch(Dispatchers.Main) {
+            while (isActive) {
+                val player = exoPlayer ?: break
+                val pos = player.currentPosition.coerceAtLeast(0L)
+                val dur = player.duration.takeIf { it > 0L }
+                _state.update { current ->
+                    current.copy(
+                        positionMs = pos,
+                        durationMs = dur ?: current.durationMs,
+                        isMediaPaused = !player.isPlaying && current.phase is PlayPhase.Streaming,
+                    )
+                }
+                delay(250L)
+            }
+        }
+
+        try {
+            finished.await()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        }
+    }
+
+    private suspend fun releaseExoPlayer() {
+        val existing = exoPlayer ?: return
+        exoPlayer = null
+        withContext(Dispatchers.Main.immediate) {
+            runCatching {
+                existing.setVideoSurface(null)
+                existing.release()
+            }
+        }
+    }
+
+    private suspend fun runNodeLiveLoop(node: NodeClient, targetSerial: String) {
+        var attempt = 0
+        while (scope.isActive && !isForegroundPaused) {
+            attempt++
+            _state.update { current ->
+                if (current.phase is PlayPhase.Streaming) current
+                else current.copy(phase = PlayPhase.Connecting("Подключение к серверу"))
+            }
+
+            frameCounter.set(0)
+            byteCounter.set(0)
+            audio.start()
+            startTelemetryTicker()
+
+            val done = CompletableDeferred<Throwable?>()
+            val ws = node.openLiveWebSocket(
+                serial = targetSerial,
+                onVideoUnit = { unit ->
+                    byteCounter.addAndGet(unit.size.toLong())
+                    decoder.submit(unit)
+                    frameCounter.incrementAndGet()
+                },
+                onAudioFrame = { alaw -> audio.enqueueAlaw(alaw) },
+                onFirstFrame = {
+                    container.cameraStatus.markOnline(targetSerial)
+                    _state.update { current ->
+                        if (current.phase is PlayPhase.Streaming) current
+                        else current.copy(phase = PlayPhase.Connecting("Декодирование кадра"))
+                    }
+                },
+                onFailure = { err -> done.complete(err) },
+            )
+            activeWebSocket = ws
+
+            val err = try {
+                done.await()
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } finally {
+                tickerJob?.cancel()
+                tickerJob = null
+                audio.stop()
+                runCatching { ws.cancel() }
+                if (activeWebSocket === ws) activeWebSocket = null
+            }
+
+            if (!scope.isActive || isForegroundPaused) return
+            val appError = err?.toAppError() ?: AppError(
+                title = "Поток прервался",
+                detail = "Сервер Iris Node закрыл видеопоток. Попробуйте подключиться снова.",
+            )
+            if (!appError.retryable || attempt >= MAX_ATTEMPTS) {
+                _state.update { it.copy(phase = PlayPhase.Failed(appError), fps = 0, kbps = 0) }
+                return
+            }
+            _state.update {
+                it.copy(phase = PlayPhase.Connecting("Переподключение ($attempt/$MAX_ATTEMPTS)"), fps = 0, kbps = 0)
+            }
+            delay(RECONNECT_DELAY_MS * attempt)
+        }
+    }
+
+    private suspend fun runDirectSessionLoop(
         targetSerial: String,
         quality: StreamQuality,
         recording: RecordingEntry?,
@@ -256,7 +546,6 @@ class LivePlayer(
         var attempt = 0
         while (scope.isActive && !isForegroundPaused) {
             attempt++
-            // Refresh stale service codes before attempt 1 (if >4h old), or force refresh on retry!
             val device: CameraDevice? = container.account.ensureFreshDevice(
                 serial = targetSerial,
                 force = attempt > 1,
