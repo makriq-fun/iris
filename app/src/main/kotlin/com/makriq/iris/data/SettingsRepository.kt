@@ -25,6 +25,9 @@ class SettingsRepository(context: Context) {
     private val _regionId = MutableStateFlow(prefs.getString(KEY_REGION, "auto") ?: "auto")
     val regionId: StateFlow<String> = _regionId.asStateFlow()
 
+    private val _cameraOrder = MutableStateFlow(CameraOrder.decode(prefs.getString(KEY_CAMERA_ORDER, null)))
+    val cameraOrder: StateFlow<List<String>> = _cameraOrder.asStateFlow()
+
     fun setTheme(mode: ThemeMode) {
         prefs.edit().putString(KEY_THEME, mode.name).apply()
         _theme.value = mode
@@ -43,6 +46,12 @@ class SettingsRepository(context: Context) {
     fun setRegionId(regionId: String) {
         prefs.edit().putString(KEY_REGION, regionId).apply()
         _regionId.value = regionId
+    }
+
+    fun setCameraOrder(serials: List<String>) {
+        val normalized = CameraOrder.decode(CameraOrder.encode(serials))
+        prefs.edit().putString(KEY_CAMERA_ORDER, CameraOrder.encode(normalized)).apply()
+        _cameraOrder.value = normalized
     }
 
     fun clientToken(): String {
@@ -67,5 +76,6 @@ class SettingsRepository(context: Context) {
         const val KEY_QUALITY = "quality"
         const val KEY_REGION = "region"
         const val KEY_CLIENT_TOKEN = "client_token"
+        const val KEY_CAMERA_ORDER = "camera_order"
     }
 }

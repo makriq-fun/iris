@@ -57,8 +57,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +85,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.toRoute
 import com.makriq.iris.data.AccountState
 import com.makriq.iris.data.AppContainer
+import com.makriq.iris.data.CameraOrder
 import com.makriq.iris.data.UpdateState
 import com.makriq.iris.ui.screens.EventsScreen
 import com.makriq.iris.ui.screens.HomeScreen
@@ -233,27 +236,42 @@ private fun SignedInShell(
                 val quality by appVm.quality.collectAsStateWithLifecycle()
                 val updateState by appVm.updateState.collectAsStateWithLifecycle()
                 val hasGitHubToken by appVm.hasGitHubToken.collectAsStateWithLifecycle()
+                val cameraOrder by appVm.cameraOrder.collectAsStateWithLifecycle()
+                val orderedDevices = remember(accountState.devices, cameraOrder) {
+                    CameraOrder.apply(accountState.devices, cameraOrder)
+                }
+                var isReorderingCameras by remember { mutableStateOf(false) }
+
+                LaunchedEffect(orderedDevices.size, pagerState.currentPage) {
+                    if (orderedDevices.size <= 1 || pagerState.currentPage != 0) {
+                        isReorderingCameras = false
+                    }
+                }
 
                 // Lazily fetch events the first time the user visits or swipes into Events.
-                LaunchedEffect(pagerState.settledPage, accountState.devices) {
+                LaunchedEffect(pagerState.settledPage, orderedDevices) {
                     if (pagerState.settledPage == 1) {
-                        eventsVm.ensureInitialized(accountState.devices.firstOrNull()?.serial)
+                        eventsVm.ensureInitialized(orderedDevices.firstOrNull()?.serial)
                     }
                 }
 
                 HorizontalPager(
                     state = pagerState,
                     beyondViewportPageCount = 1,
+                    userScrollEnabled = !isReorderingCameras,
                     modifier = Modifier.fillMaxSize(),
                 ) { page ->
                     when (page) {
                         0 -> HomeScreen(
                             login = accountState.login,
-                            devices = accountState.devices,
+                            devices = orderedDevices,
                             statuses = statuses,
                             thumbVersions = thumbVersions,
                             snapshots = container.snapshots,
                             refreshing = accountState.refreshing,
+                            reordering = isReorderingCameras,
+                            onReorderingChange = { isReorderingCameras = it },
+                            onReorderCameras = appVm::setCameraOrder,
                             onOpenCamera = { device ->
                                 navController.navigate(LiveDest(serial = device.serial))
                             },
@@ -263,7 +281,7 @@ private fun SignedInShell(
                         )
 
                         1 -> EventsScreen(
-                            devices = accountState.devices,
+                            devices = orderedDevices,
                             state = eventsState,
                             onSelectCamera = eventsVm::selectCamera,
                             onSelectFilter = eventsVm::selectFilter,

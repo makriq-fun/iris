@@ -29,6 +29,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     val dynamicColor: StateFlow<Boolean> = container.settings.dynamicColor
     val quality: StateFlow<StreamQuality> = container.settings.quality
     val regionId: StateFlow<String> = container.settings.regionId
+    val cameraOrder: StateFlow<List<String>> = container.settings.cameraOrder
 
     val updateState: StateFlow<UpdateState> = container.updater.state
     val hasGitHubToken: StateFlow<Boolean> = container.updater.hasToken
@@ -122,6 +123,7 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
     fun setTheme(mode: ThemeMode) = container.settings.setTheme(mode)
     fun setDynamicColor(enabled: Boolean) = container.settings.setDynamicColor(enabled)
     fun setQuality(quality: StreamQuality) = container.settings.setQuality(quality)
+    fun setCameraOrder(serials: List<String>) = container.settings.setCameraOrder(serials)
 
     companion object {
         fun factory(container: AppContainer): ViewModelProvider.Factory =
