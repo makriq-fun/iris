@@ -61,7 +61,9 @@ fi
 
 PUBLIC_HOST="$(prompt_val IRIS_PUBLIC_HOST "Внешний IP или домен сервера" "$DEFAULT_HOST")"
 
-if [ "$LISTEN_PORT" = "443" ] && [ "$DEFAULT_SCHEME" = "https" ]; then
+if [ -n "${IRIS_PUBLIC_URL:-}" ]; then
+  PUBLIC_URL="$IRIS_PUBLIC_URL"
+elif [ "$LISTEN_PORT" = "443" ] && [ "$DEFAULT_SCHEME" = "https" ]; then
   PUBLIC_URL="https://${PUBLIC_HOST}"
 else
   PUBLIC_URL="${DEFAULT_SCHEME}://${PUBLIC_HOST}:${LISTEN_PORT}"
@@ -212,7 +214,7 @@ CONTAINER="iris-node"
 cmd="${1:-help}"
 shift || true
 
-TTY_FLAG="-i"
+TTY_FLAG=""
 if [ -t 0 ] && [ -t 1 ]; then
   TTY_FLAG="-it"
 fi
