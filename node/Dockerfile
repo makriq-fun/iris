@@ -12,7 +12,7 @@ RUN chmod +x ./gradlew \
     && ./gradlew :node:installDist -PskipApp=true --no-daemon
 
 FROM eclipse-temurin:21-jre-alpine
-RUN apk add --no-cache ffmpeg tzdata
+RUN apk add --no-cache ffmpeg tzdata tini curl
 
 WORKDIR /opt/iris-node
 COPY --from=builder /src/node/build/install/iris-node /opt/iris-node
@@ -24,7 +24,7 @@ VOLUME ["/config", "/data"]
 EXPOSE 8443
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD wget -qO- --no-check-certificate https://127.0.0.1:8443/health || wget -qO- http://127.0.0.1:8443/health || exit 1
+    CMD curl -fsS http://127.0.0.1:8443/health >/dev/null || curl -fsSk https://127.0.0.1:8443/health >/dev/null || exit 1
 
-ENTRYPOINT ["/opt/iris-node/bin/iris-node"]
+ENTRYPOINT ["/sbin/tini", "--", "/opt/iris-node/bin/iris-node"]
 CMD ["serve", "--config", "/config/config.json"]
