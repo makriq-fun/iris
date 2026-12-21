@@ -20,12 +20,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
@@ -33,6 +32,7 @@ import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Person
@@ -40,14 +40,16 @@ import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -64,11 +66,11 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -129,7 +131,7 @@ fun EventsScreen(
     }
     val filterOptions = remember {
         listOf(
-            null to "Все",
+            null to "Все типы",
             EventKind.HUMAN to "Люди",
             EventKind.MOTION to "Движение",
             EventKind.VEHICLE to "Авто",
@@ -203,45 +205,27 @@ fun EventsScreen(
                 .padding(top = innerPadding.calculateTopPadding()),
         ) {
             Column(Modifier.fillMaxSize()) {
-                // Camera selector — horizontally scrollable, all cameras accessible
-                if (devices.size > 1) {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        item {
-                            FilterChip(
-                                selected = state.selectedSerial == null,
-                                onClick = { onSelectCamera(null) },
-                                label = { Text("Все камеры") },
-                            )
-                        }
-                        items(devices, key = { it.serial }) { cam ->
-                            FilterChip(
-                                selected = state.selectedSerial == cam.serial,
-                                onClick = { onSelectCamera(cam.serial) },
-                                label = { Text(cam.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                }
-
-                // Event type filter chips
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(filterOptions, key = { it.second }) { (kind, label) ->
-                        FilterChip(
-                            selected = state.selectedFilter == kind,
-                            onClick = { onSelectFilter(kind) },
-                            label = { Text(label) },
+                    if (devices.size > 1) {
+                        EventFilterMenu(
+                            icon = Icons.Rounded.Videocam,
+                            selected = state.selectedSerial,
+                            options = listOf(null to "Все камеры") + devices.map { it.serial to it.name },
+                            onSelect = onSelectCamera,
+                            modifier = Modifier.weight(1f),
                         )
                     }
+                    EventFilterMenu(
+                        icon = state.selectedFilter?.let { eventKindIcon(it) } ?: Icons.Rounded.Tune,
+                        selected = state.selectedFilter,
+                        options = filterOptions,
+                        onSelect = onSelectFilter,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-
-                Spacer(Modifier.height(8.dp))
 
                 when {
                     state.loading -> {
@@ -366,6 +350,50 @@ fun EventsScreen(
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun <T> EventFilterMenu(
+    icon: ImageVector,
+    selected: T?,
+    options: List<Pair<T?, String>>,
+    onSelect: (T?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val label = options.firstOrNull { it.first == selected }?.second ?: options.first().second
+    val colors = MaterialTheme.colorScheme
+    Box(modifier) {
+        FilledTonalButton(
+            onClick = { expanded = true },
+            modifier = Modifier.fillMaxWidth(),
+            shapes = ButtonDefaults.shapes(),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = if (selected == null) colors.surfaceContainerHigh else colors.primaryContainer,
+                contentColor = if (selected == null) colors.onSurface else colors.onPrimaryContainer,
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Icon(icon, null, Modifier.size(20.dp), tint = if (selected == null) colors.primary else colors.onPrimaryContainer)
+            Spacer(Modifier.width(8.dp))
+            Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(20.dp))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (value, title) ->
+                DropdownMenuItem(
+                    text = { Text(title) },
+                    trailingIcon = {
+                        if (selected == value) Icon(Icons.Rounded.Check, "Выбрано", tint = colors.primary)
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(value)
+                    },
+                )
+            }
+        }
     }
 }
 

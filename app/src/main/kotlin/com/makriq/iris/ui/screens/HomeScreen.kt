@@ -476,7 +476,7 @@ private fun CameraCard(
                     .fillMaxWidth()
                     .aspectRatio(when {
                         featured -> 1.42f
-                        compact -> 1.08f
+                        compact -> 1.25f
                         else -> 16f / 9f
                     })
                     .clip(if (featured) MaterialTheme.shapes.extraLarge else RoundedCornerShape(0.dp))
