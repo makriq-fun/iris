@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -82,7 +83,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -455,7 +455,8 @@ fun LiveScreen(
                     .statusBarsPadding()
                     .navigationBarsPadding(),
             ) {
-                val wideLive = state.isLive && !state.isDualLensVertical && maxHeight >= 480.dp && !showPtz
+                val useActionTiles = state.isLive && !state.isDualLensVertical && maxHeight >= 540.dp
+                val wideLive = useActionTiles && !showPtz
                 val viewport = if (wideLive) {
                     Modifier.heightIn(max = maxHeight * 0.48f).aspectRatio(effectiveAspect ?: (16f / 9f))
                 } else null
@@ -548,6 +549,19 @@ fun LiveScreen(
                         ) {
                             sharedTexture(effectiveAspect, lensMode, state.isDualLensVertical, false)
                         }
+                        if (useActionTiles) {
+                            IconButton(
+                                onClick = { isFullscreen = true },
+                                shapes = IconButtonDefaults.shapes(),
+                                colors = IconButtonDefaults.iconButtonColors(
+                                    containerColor = Color.Black.copy(alpha = 0.55f),
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Fullscreen, "Во весь экран")
+                            }
+                        }
                     }
 
                     AnimatedVisibility(
@@ -623,7 +637,16 @@ fun LiveScreen(
                             .padding(vertical = 12.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        LiveFloatingToolbar(
+                        if (useActionTiles) {
+                            CameraActions(
+                                audioOn = state.audioOn,
+                                ptzOpen = showPtz,
+                                onAudio = onToggleAudio,
+                                onPhoto = takeSnapshot,
+                                onPtz = { showPtz = !showPtz },
+                                onArchive = onOpenArchive,
+                            )
+                        } else LiveFloatingToolbar(
                             audioOn = state.audioOn,
                             ptzOpen = showPtz,
                             isFullscreen = false,
@@ -652,11 +675,11 @@ fun LiveScreen(
                     if (wideLive) {
                         Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text("Последние события", style = MaterialTheme.typography.titleMediumEmphasized, modifier = Modifier.weight(1f))
+                                Text("Последние события", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
                                 IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefreshEvents, enabled = !recent.loading && !recent.refreshing) {
                                     Icon(Icons.Rounded.Refresh, "Обновить события")
                                 }
-                                TextButton(onClick = onOpenArchive) { Text("Архив") }
+
                             }
                             if (recent.events.isEmpty()) {
                                 Text(
@@ -961,6 +984,73 @@ private fun QualityPill(label: String, selected: Boolean, onClick: () -> Unit) {
                 style = MaterialTheme.typography.labelMedium,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             )
+        }
+    }
+}
+
+@Composable
+private fun CameraActions(
+    audioOn: Boolean,
+    ptzOpen: Boolean,
+    onAudio: () -> Unit,
+    onPhoto: () -> Unit,
+    onPtz: () -> Unit,
+    onArchive: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val colors = MaterialTheme.colorScheme
+        val neutral = ButtonDefaults.filledTonalButtonColors(
+            containerColor = colors.surfaceContainerHigh,
+            contentColor = colors.onSurface,
+        )
+        val selected = ButtonDefaults.filledTonalButtonColors(
+            containerColor = colors.primary,
+            contentColor = colors.onPrimary,
+        )
+        CameraAction(
+            if (audioOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+            if (audioOn) "Звук" else "Без звука",
+            if (audioOn) selected else neutral,
+            onAudio, Modifier.weight(1f),
+        )
+        CameraAction(Icons.Rounded.PhotoCamera, "Снимок", neutral, onPhoto, Modifier.weight(1f))
+        CameraAction(
+            Icons.Rounded.ControlCamera, "Поворот", if (ptzOpen) selected else neutral,
+            onPtz, Modifier.weight(1f),
+        )
+        CameraAction(
+            Icons.Rounded.History, "Архив",
+            ButtonDefaults.filledTonalButtonColors(
+                containerColor = colors.tertiaryContainer,
+                contentColor = colors.onTertiaryContainer,
+            ),
+            onArchive, Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun CameraAction(
+    icon: ImageVector,
+    label: String,
+    colors: ButtonColors,
+    onClick: () -> Unit,
+    modifier: Modifier,
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        colors = colors,
+        shapes = ButtonDefaults.shapes(MaterialTheme.shapes.large, CircleShape),
+        modifier = modifier.height(80.dp),
+        contentPadding = PaddingValues(2.dp),
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, null, Modifier.size(26.dp))
+            Spacer(Modifier.height(6.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
     }
 }

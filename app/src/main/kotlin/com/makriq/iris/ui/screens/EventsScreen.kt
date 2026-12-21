@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -44,11 +45,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
@@ -58,6 +61,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -69,6 +73,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -92,7 +97,6 @@ import com.makriq.iris.protocol.alarm.EventKind
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.EventsUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
-import com.makriq.iris.ui.components.segmentedItemShape
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -313,7 +317,8 @@ fun EventsScreen(
                                         subtitle = if (state.selectedSerial == null) {
                                             devices.find { it.serial == event.serial }?.name
                                         } else null,
-                                        shape = segmentedItemShape(idx, dayEvents.size),
+                                        timeline = true,
+                                        shape = MaterialTheme.shapes.large,
                                         onClick = { openedEvent = event },
                                         onOpenVideo = event.recordingId?.let { recId ->
                                             val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
@@ -325,7 +330,7 @@ fun EventsScreen(
                                         },
                                     )
                                     if (idx < dayEvents.lastIndex) {
-                                        Spacer(Modifier.height(3.dp))
+                                        Spacer(Modifier.height(14.dp))
                                     }
                                 }
                             }
@@ -365,14 +370,91 @@ fun EventsScreen(
 }
 
 @Composable
+private fun EventImage(event: AlarmEvent, modifier: Modifier) {
+    AsyncImage(
+        model = ImageRequest.Builder(LocalContext.current)
+            .data(event.imageUrl)
+            .memoryCacheKey(event.stableImageKey)
+            .diskCacheKey(event.stableImageKey)
+            .crossfade(true)
+            .build(),
+        contentDescription = eventKindTitle(event.kind),
+        contentScale = ContentScale.Crop,
+        modifier = modifier,
+    )
+}
+
+@Composable
 internal fun EventRow(
     event: AlarmEvent,
     shape: androidx.compose.ui.graphics.Shape,
     subtitle: String? = null,
+    timeline: Boolean = false,
     onClick: () -> Unit,
     onOpenVideo: (() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
+    if (timeline) {
+        Row(Modifier.fillMaxWidth()) {
+            val scheme = MaterialTheme.colorScheme
+            val (accent, ink) = when (event.kind) {
+                EventKind.HUMAN, EventKind.FACE -> scheme.primary to scheme.onPrimary
+                EventKind.VEHICLE -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+                else -> scheme.secondaryContainer to scheme.onSecondaryContainer
+            }
+            Column(Modifier.width(58.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier.size(44.dp)
+                        .clip(if (event.kind == EventKind.HUMAN) MaterialShapes.Cookie7Sided.toShape() else CircleShape)
+                        .background(accent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(eventKindIcon(event.kind), null, tint = ink)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    extractClock(event.timeText).take(5),
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.width(2.dp).height(64.dp).background(scheme.outlineVariant, CircleShape))
+            }
+            Spacer(Modifier.width(10.dp))
+            Surface(
+                onClick = onClick,
+                shape = shape,
+                color = scheme.surfaceContainerHigh,
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(Modifier.fillMaxWidth().aspectRatio(1.78f)) {
+                    if (event.imageUrl.isNotBlank()) {
+                        EventImage(event, Modifier.fillMaxSize())
+                    } else {
+                        Icon(eventKindIcon(event.kind), null, Modifier.align(Alignment.Center).size(48.dp))
+                    }
+                    Box(Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(0.25f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.88f)),
+                    ))
+                    Row(
+                        Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(eventKindTitle(event.kind), color = Color.White, style = MaterialTheme.typography.titleMediumEmphasized)
+                            if (subtitle != null) {
+                                Text(subtitle, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onOpenVideo != null) {
+                            FilledIconButton(onClick = onOpenVideo, shapes = IconButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.PlayArrow, "Смотреть видео")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     Surface(
         onClick = onClick,
         shape = shape,
@@ -397,17 +479,7 @@ internal fun EventRow(
                     modifier = Modifier.size(24.dp),
                 )
                 if (event.imageUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(event.imageUrl)
-                            .memoryCacheKey(event.stableImageKey)
-                            .diskCacheKey(event.stableImageKey)
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = eventKindTitle(event.kind),
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    EventImage(event, Modifier.fillMaxSize())
                 }
             }
 

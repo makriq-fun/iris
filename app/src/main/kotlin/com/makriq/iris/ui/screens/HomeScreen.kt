@@ -22,6 +22,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -29,15 +30,21 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Group
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.ViewAgenda
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilledTonalToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -86,12 +93,15 @@ import com.makriq.iris.data.SnapshotStore
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.components.CameraStatusBadge
 import com.makriq.iris.ui.components.ExpressiveStateView
+import com.makriq.iris.ui.components.IrisEmblem
 import com.makriq.iris.ui.theme.LocalIrisSemantics
 import java.io.File
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.isActive
+
+private enum class CameraLayout { OVERVIEW, GRID, LIST }
 
 @Composable
 fun HomeScreen(
@@ -112,7 +122,7 @@ fun HomeScreen(
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
-    var grid by rememberSaveable { mutableStateOf(false) }
+    var layout by rememberSaveable { mutableStateOf(CameraLayout.OVERVIEW) }
     val online = devices.count { statuses[it.serial] == CameraReachability.ONLINE }
     val offline = devices.count { statuses[it.serial] == CameraReachability.OFFLINE }
     val listState = rememberLazyListState()
@@ -206,26 +216,13 @@ fun HomeScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
-                        Text("Камеры", style = MaterialTheme.typography.headlineSmallEmphasized)
-                        if (devices.isNotEmpty()) {
-                            Text(
-                                "В сети $online из ${devices.size}" + if (offline > 0) "  ·  Не в сети $offline" else "",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IrisEmblem(size = 40.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text("Iris", style = MaterialTheme.typography.headlineSmallEmphasized)
                     }
                 },
                 actions = {
-                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = { grid = !grid }) {
-                        Icon(
-                            if (grid) Icons.Rounded.ViewAgenda else Icons.Rounded.GridView,
-                            if (grid) "Показать списком" else "Показать сеткой",
-                        )
-                    }
                     IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefresh, enabled = !refreshing) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
@@ -262,107 +259,160 @@ fun HomeScreen(
                 .fillMaxSize()
                 .padding(top = innerPadding.calculateTopPadding()),
         ) {
-            if (devices.isEmpty()) {
-                ExpressiveStateView(
-                    icon = Icons.Rounded.VideocamOff,
-                    title = "Камер пока нет",
-                    detail = "На этом аккаунте iCSee не найдено устройств. Добавьте камеру в аккаунт и обновите список.",
-                    actionLabel = "Обновить",
-                    onAction = onRefresh,
-                    modifier = Modifier.padding(top = 32.dp),
-                )
-            } else if (grid) {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(
-                        start = 12.dp, end = 12.dp, top = 10.dp,
-                        bottom = bottomBarPadding.calculateBottomPadding() + 16.dp,
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    items(devices, key = { it.serial }) { device ->
-                        val file = snapshots.thumbnailFile(device.serial)
-                        CameraCard(
-                            device = device,
-                            status = statuses[device.serial] ?: CameraReachability.CHECKING,
-                            recording = device.serial in recording,
-                            thumbnailFile = file.takeIf { it.exists() },
-                            thumbnailVersion = thumbVersions[device.serial] ?: file.lastModified(),
-                            compact = true,
-                            onClick = { onOpenCamera(device) },
-                            onEvents = { onEvents(device) },
-                            onArchive = { onArchive(device) },
-                        )
+            Column {
+                if (devices.isNotEmpty()) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Камеры", style = MaterialTheme.typography.displaySmall)
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.size(8.dp).background(
+                                    if (offline > 0) LocalIrisSemantics.current.warning else LocalIrisSemantics.current.online,
+                                    CircleShape,
+                                ))
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    "$online из ${devices.size} в сети",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween)) {
+                            CameraLayout.entries.forEach { mode ->
+                                val shapes = when (mode) {
+                                    CameraLayout.OVERVIEW -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                    CameraLayout.GRID -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                    CameraLayout.LIST -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                }
+                                FilledTonalToggleButton(
+                                    checked = layout == mode,
+                                    onCheckedChange = { layout = mode },
+                                    shapes = shapes,
+                                    modifier = Modifier.width(48.dp),
+                                    contentPadding = PaddingValues(0.dp),
+                                ) {
+                                    when (mode) {
+                                        CameraLayout.OVERVIEW -> Icon(Icons.Rounded.Dashboard, "Обзор")
+                                        CameraLayout.GRID -> Icon(Icons.Rounded.GridView, "Сетка")
+                                        CameraLayout.LIST -> Icon(Icons.Rounded.ViewAgenda, "Список и порядок камер")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectDragGesturesAfterLongPress(
-                                onDragStart = { offset ->
-                                    if (currentDevices.size <= 1) return@detectDragGesturesAfterLongPress
-                                    val layoutInfo = listState.layoutInfo
-                                    val contentY = offset.y + layoutInfo.viewportStartOffset
-                                    val hit = layoutInfo.visibleItemsInfo.firstOrNull { item ->
-                                        contentY >= item.offset && contentY <= item.offset + item.size
-                                    }
-                                    val serial = hit?.key as? String ?: return@detectDragGesturesAfterLongPress
-                                    draggedSerial = serial
-                                    draggedOffset = 0f
-                                    pointerY = offset.y
-                                    currentOnDraggingChange(true)
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                },
-                                onDragEnd = {
-                                    draggedSerial = null
-                                    draggedOffset = 0f
-                                    currentOnDraggingChange(false)
-                                },
-                                onDragCancel = {
-                                    draggedSerial = null
-                                    draggedOffset = 0f
-                                    currentOnDraggingChange(false)
-                                },
-                                onDrag = { change, dragAmount ->
-                                    val serial = draggedSerial ?: return@detectDragGesturesAfterLongPress
-                                    change.consume()
-                                    draggedOffset += dragAmount.y
-                                    pointerY += dragAmount.y
-                                    checkAndApplySwap(serial)
-                                },
+                if (devices.isEmpty()) {
+                    ExpressiveStateView(
+                        icon = Icons.Rounded.VideocamOff,
+                        title = "Камер пока нет",
+                        detail = "На этом аккаунте iCSee не найдено устройств. Добавьте камеру в аккаунт и обновите список.",
+                        actionLabel = "Обновить",
+                        onAction = onRefresh,
+                        modifier = Modifier.padding(top = 32.dp),
+                    )
+                } else if (layout != CameraLayout.LIST) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(2),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp, end = 16.dp, top = 8.dp,
+                            bottom = bottomBarPadding.calculateBottomPadding() + 16.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        val featured = devices.first().takeIf { layout == CameraLayout.OVERVIEW }
+                        items(
+                            devices,
+                            key = { it.serial },
+                            span = { GridItemSpan(if (it == featured) maxLineSpan else 1) },
+                        ) { device ->
+                            val file = snapshots.thumbnailFile(device.serial)
+                            CameraCard(
+                                device = device,
+                                status = statuses[device.serial] ?: CameraReachability.CHECKING,
+                                recording = device.serial in recording,
+                                thumbnailFile = file.takeIf { it.exists() },
+                                thumbnailVersion = thumbVersions[device.serial] ?: file.lastModified(),
+                                compact = device != featured,
+                                featured = device == featured,
+                                modifier = Modifier.animateItem(),
+                                onClick = { onOpenCamera(device) },
+                                onEvents = { onEvents(device) },
+                                onArchive = { onArchive(device) },
                             )
-                        },
-                    contentPadding = PaddingValues(
-                        start = 16.dp,
-                        end = 16.dp,
-                        top = 8.dp,
-                        bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
-                    ),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
-                ) {
-                    items(devices, key = { it.serial }) { device ->
-                        val isDragged = draggedSerial == device.serial
-                        val reachability = statuses[device.serial] ?: CameraReachability.CHECKING
-                        val thumbFile = snapshots.thumbnailFile(device.serial)
-                        val thumbVersion = thumbVersions[device.serial] ?: thumbFile.lastModified()
-                        CameraCard(
-                            device = device,
-                            status = reachability,
-                            recording = device.serial in recording,
-                            thumbnailFile = thumbFile.takeIf { it.exists() },
-                            thumbnailVersion = thumbVersion,
-                            onEvents = { onEvents(device) },
-                            onArchive = { onArchive(device) },
-                            isDragged = isDragged,
-                            dragOffsetY = if (isDragged) draggedOffset else 0f,
-                            onClick = { onOpenCamera(device) },
-                            modifier = if (isDragged) Modifier else Modifier.animateItem(),
-                        )
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = { offset ->
+                                        if (currentDevices.size <= 1) return@detectDragGesturesAfterLongPress
+                                        val layoutInfo = listState.layoutInfo
+                                        val contentY = offset.y + layoutInfo.viewportStartOffset
+                                        val hit = layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                            contentY >= item.offset && contentY <= item.offset + item.size
+                                        }
+                                        val serial = hit?.key as? String ?: return@detectDragGesturesAfterLongPress
+                                        draggedSerial = serial
+                                        draggedOffset = 0f
+                                        pointerY = offset.y
+                                        currentOnDraggingChange(true)
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    },
+                                    onDragEnd = {
+                                        draggedSerial = null
+                                        draggedOffset = 0f
+                                        currentOnDraggingChange(false)
+                                    },
+                                    onDragCancel = {
+                                        draggedSerial = null
+                                        draggedOffset = 0f
+                                        currentOnDraggingChange(false)
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        val serial = draggedSerial ?: return@detectDragGesturesAfterLongPress
+                                        change.consume()
+                                        draggedOffset += dragAmount.y
+                                        pointerY += dragAmount.y
+                                        checkAndApplySwap(serial)
+                                    },
+                                )
+                            },
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 8.dp,
+                            bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                    ) {
+                        items(devices, key = { it.serial }) { device ->
+                            val isDragged = draggedSerial == device.serial
+                            val reachability = statuses[device.serial] ?: CameraReachability.CHECKING
+                            val thumbFile = snapshots.thumbnailFile(device.serial)
+                            val thumbVersion = thumbVersions[device.serial] ?: thumbFile.lastModified()
+                            CameraCard(
+                                device = device,
+                                status = reachability,
+                                recording = device.serial in recording,
+                                thumbnailFile = thumbFile.takeIf { it.exists() },
+                                thumbnailVersion = thumbVersion,
+                                onEvents = { onEvents(device) },
+                                onArchive = { onArchive(device) },
+                                isDragged = isDragged,
+                                dragOffsetY = if (isDragged) draggedOffset else 0f,
+                                onClick = { onOpenCamera(device) },
+                                modifier = if (isDragged) Modifier else Modifier.animateItem(),
+                            )
+                        }
                     }
                 }
             }
@@ -378,6 +428,7 @@ private fun CameraCard(
     thumbnailFile: File?,
     thumbnailVersion: Long,
     compact: Boolean = false,
+    featured: Boolean = false,
     isDragged: Boolean = false,
     dragOffsetY: Float = 0f,
     onEvents: () -> Unit,
@@ -386,7 +437,7 @@ private fun CameraCard(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val cardShape = RoundedCornerShape(if (compact) 18.dp else 24.dp)
+    val cardShape = if (featured) MaterialTheme.shapes.extraLarge else MaterialTheme.shapes.large
     val scale by animateFloatAsState(
         targetValue = if (isDragged) 1.03f else 1f,
         animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
@@ -419,11 +470,16 @@ private fun CameraCard(
             },
     ) {
         Column {
-            // 16:9 visual preview banner (cached last camera frame or clean tonal artwork)
+            val overlay = featured || compact
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(if (compact) 1.35f else 16f / 9f)
+                    .aspectRatio(when {
+                        featured -> 1.42f
+                        compact -> 1.08f
+                        else -> 16f / 9f
+                    })
+                    .clip(if (featured) MaterialTheme.shapes.extraLarge else RoundedCornerShape(0.dp))
                     .background(
                         Brush.linearGradient(
                             listOf(
@@ -477,6 +533,48 @@ private fun CameraCard(
                     }
                 }
 
+                if (overlay) {
+                    Box(
+                        Modifier.fillMaxSize().background(
+                            Brush.verticalGradient(
+                                0.30f to Color.Transparent,
+                                1f to Color.Black.copy(alpha = 0.86f),
+                            ),
+                        ),
+                    )
+                    Row(
+                        modifier = Modifier.align(Alignment.BottomStart)
+                            .padding(if (featured) 20.dp else 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                device.name,
+                                style = if (featured) MaterialTheme.typography.headlineSmallEmphasized else MaterialTheme.typography.titleMediumEmphasized,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                previewCaption(thumbnailFile, thumbnailVersion, compact),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (featured) {
+                            Box(
+                                Modifier.size(60.dp).clip(MaterialShapes.Cookie7Sided.toShape())
+                                    .background(MaterialTheme.colorScheme.primaryFixed),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(Icons.Rounded.PlayArrow, "Эфир", Modifier.size(34.dp), tint = MaterialTheme.colorScheme.onPrimaryFixed)
+                            }
+                        }
+                    }
+                }
+
                 // Real reachability status badge (top-start)
                 CameraStatusBadge(
                     status = status,
@@ -489,21 +587,21 @@ private fun CameraCard(
                     Surface(
                         shape = CircleShape,
                         color = LocalIrisSemantics.current.liveContainer,
-                        modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                        modifier = Modifier.align(if (overlay) Alignment.TopEnd else Alignment.BottomEnd).padding(12.dp),
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(Modifier.size(7.dp).background(LocalIrisSemantics.current.live, CircleShape))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Запись", color = LocalIrisSemantics.current.onLiveContainer, style = MaterialTheme.typography.labelSmall)
+                            if (!compact) Spacer(Modifier.width(6.dp))
+                            if (!compact) Text("Запись", color = LocalIrisSemantics.current.onLiveContainer, style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
 
                 // Shared access pill (top-end, only if shared)
-                if (device.shared && !compact) {
+                if (device.shared && !compact && !(recording && featured)) {
                     Surface(
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
@@ -532,25 +630,46 @@ private fun CameraCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(horizontal = if (compact) 12.dp else 16.dp, vertical = 10.dp),
+            if (featured) {
+                Row(
+                    Modifier.fillMaxWidth().padding(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                ) {
+                    FilledTonalButton(
+                        onClick = onEvents,
+                        modifier = Modifier.weight(1f).height(50.dp),
+                        shapes = ButtonDefaults.shapes(ButtonGroupDefaults.connectedLeadingButtonShape, ButtonGroupDefaults.connectedLeadingButtonPressShape),
+                        contentPadding = PaddingValues(4.dp),
+                    ) {
+                        Icon(Icons.Rounded.Notifications, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("События")
+                    }
+                    FilledTonalButton(
+                        onClick = onArchive,
+                        modifier = Modifier.weight(1f).height(50.dp),
+                        shapes = ButtonDefaults.shapes(ButtonGroupDefaults.connectedTrailingButtonShape, ButtonGroupDefaults.connectedTrailingButtonPressShape),
+                        contentPadding = PaddingValues(4.dp),
+                    ) {
+                        Icon(Icons.Rounded.History, null, Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Архив")
+                    }
+                }
+            }
+            if (!overlay) Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         device.name,
-                        style = if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMediumEmphasized,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val caption = remember(thumbnailVersion, thumbnailFile) {
-                        if (thumbnailFile == null) "Нет снимка" else {
-                            val time = Instant.ofEpochMilli(thumbnailVersion).atZone(ZoneId.systemDefault())
-                            (if (compact) "" else "Сохранено · ") + time.format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
-                        }
-                    }
                     Text(
-                        caption,
+                        previewCaption(thumbnailFile, thumbnailVersion, compact),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -568,4 +687,10 @@ private fun CameraCard(
             }
         }
     }
+}
+
+private fun previewCaption(file: File?, version: Long, compact: Boolean): String {
+    if (file == null) return "Нет снимка"
+    val time = Instant.ofEpochMilli(version).atZone(ZoneId.systemDefault())
+    return (if (compact) "" else "Снимок · ") + time.format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
 }
