@@ -8,7 +8,7 @@
 
 *Kotlin · Jetpack Compose · Material 3 Expressive · Ktor · Docker*
 
-[![Release](https://img.shields.io/github/v/release/makriq-fun/iris?style=flat-square&color=6C5CE7&label=Release)](https://github.com/makriq-fun/iris/releases/latest)
+[![Release](https://img.shields.io/github/v/release/makriq-fun/iris?style=flat-square&color=006B60&label=Release)](https://github.com/makriq-fun/iris/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/makriq-fun/iris/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/makriq-fun/iris/actions/workflows/ci.yml)
 [![Android](https://img.shields.io/badge/Android-8.0%2B-3DDC84?style=flat-square&logo=android&logoColor=white)](https://github.com/makriq-fun/iris/releases/latest)
 [![Docker](https://img.shields.io/badge/GHCR-iris--node-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/makriq-fun/iris/pkgs/container/iris-node)
@@ -21,34 +21,50 @@
 
 ## 📸 Скриншоты
 
+Экраны Compose на демонстрационных данных. В плеере показан статичный кадр.
+
 <div align="center">
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/cameras.png" alt="Список камер" width="240" /><br />
-      <sub><b>Камеры</b> — статус и превью</sub>
+      <img src="docs/screenshots/redesign/list.png" alt="Камеры" width="240" /><br />
+      <sub><b>Камеры</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/live.png" alt="Прямой эфир" width="240" /><br />
-      <sub><b>Прямой эфир</b> — HEVC, HD/SD, PTZ</sub>
+      <img src="docs/screenshots/redesign/live.png" alt="Прямой эфир" width="240" /><br />
+      <sub><b>Прямой эфир</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/archive.png" alt="Архив сервера" width="240" /><br />
-      <sub><b>Архив</b> — клипы и закрепление</sub>
+      <img src="docs/screenshots/redesign/events.png" alt="События" width="240" /><br />
+      <sub><b>События</b></sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/screenshots/events.png" alt="События" width="240" /><br />
-      <sub><b>События</b> — фильтры и снимки</sub>
+      <img src="docs/screenshots/redesign/list-light.png" alt="Светлая тема" width="240" /><br />
+      <sub><b>Светлая тема</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/settings.png" alt="Настройки" width="240" /><br />
-      <sub><b>Настройки</b> — сервер и хранилище</sub>
+      <img src="docs/screenshots/redesign/live-light.png" alt="Эфир и события" width="240" /><br />
+      <sub><b>Эфир и события</b></sub>
     </td>
     <td align="center" width="33%">
-      <img src="docs/screenshots/login.png" alt="Экран входа" width="240" /><br />
-      <sub><b>Вход</b> — QR, <code>iris://</code> и iCSee</sub>
+      <img src="docs/screenshots/redesign/events-light.png" alt="Фильтры событий" width="240" /><br />
+      <sub><b>Фильтры событий</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/redesign/grid.png" alt="Сетка камер" width="240" /><br />
+      <sub><b>Сетка камер</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/redesign/archive.png" alt="Архив по часам" width="240" /><br />
+      <sub><b>Архив по часам</b></sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/redesign/login.png" alt="Подключение" width="240" /><br />
+      <sub><b>Подключение</b></sub>
     </td>
   </tr>
 </table>
@@ -68,12 +84,12 @@
 - Режим кадрирования для **двухлинзовых камер** (`Обе` / `Верх` / `Низ`) и управление поворотом **PTZ**.
 
 ### События и архив
-- **Лента событий** с фильтрами по камере и типу (люди, движение, авто, животные и др.), кэшированием снимков (Coil 3), полноэкранным просмотром и нативными уведомлениями.
+- **Общая лента событий** с фильтрами по дате, камере и типу (люди, движение, авто, животные и др.), кэшированием снимков (Coil 3), полноэкранным просмотром и нативными уведомлениями.
 - **Архив**: просмотр записей с SD-карты камеры (в прямом режиме) или серверного архива MP4 с перемоткой (Media3 ExoPlayer по HTTP `Range`), закреплением важных клипов и сохранением в `Movies/Iris`.
 
 ### Интерфейс
-- **Material 3 Expressive** (шрифт Onest, тёмная и светлая темы, динамические цвета Android 12+).
-- Плавающая панель навигации со свайпами, настройка порядка камер долгим нажатием и встроенная проверка обновлений из GitHub Releases.
+- **Material 3 Expressive** (шрифт Onest, тёмная и светлая темы, опциональные динамические цвета Android 12+).
+- Список и сетка камер, плавающая панель навигации со свайпами, настройка порядка камер долгим нажатием в списке и встроенная проверка обновлений из GitHub Releases.
 
 ---
 

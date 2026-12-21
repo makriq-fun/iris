@@ -106,6 +106,7 @@ private data class LiveDest(
     val serial: String,
     val recordingId: String? = null,
     val seekMs: Long = 0L,
+    val openArchive: Boolean = false,
 )
 
 private data class TopTab(
@@ -341,12 +342,21 @@ private fun SignedInShell(
                             devices = orderedDevices,
                             statuses = statuses,
                             thumbVersions = thumbVersions,
+                            recording = nodeState?.nodeCameras?.filterValues { it.recordingActive }?.keys.orEmpty(),
                             snapshots = container.snapshots,
                             refreshing = refreshing,
                             onDraggingChange = { isDraggingCamera = it },
                             onReorderCameras = appVm::setCameraOrder,
                             onOpenCamera = { device ->
                                 navController.navigate(LiveDest(serial = device.serial))
+                            },
+                            onEvents = { device ->
+                                eventsVm.selectFilter(null)
+                                eventsVm.selectCamera(device.serial)
+                                scrollToTab(1)
+                            },
+                            onArchive = { device ->
+                                navController.navigate(LiveDest(serial = device.serial, openArchive = true))
                             },
                             onRefresh = appVm::refreshDevicesAndStatuses,
                             onOpenSettings = { scrollToTab(2) },
@@ -423,6 +433,9 @@ private fun SignedInShell(
                     return@composable
                 }
 
+                LaunchedEffect(liveVm) {
+                    if (dest.openArchive) liveVm.openArchive()
+                }
                 val liveLifecycle = LocalLifecycleOwner.current
                 DisposableEffect(liveLifecycle, liveVm) {
                     val observer = LifecycleEventObserver { _, event ->
@@ -436,6 +449,12 @@ private fun SignedInShell(
                     onDispose { liveLifecycle.lifecycle.removeObserver(observer) }
                 }
 
+                val recentVm: EventsViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = EventsViewModel.factory(container),
+                )
+                val recent by recentVm.uiState.collectAsStateWithLifecycle()
+                LaunchedEffect(recentVm) { recentVm.selectCamera(device.serial) }
                 val playback by liveVm.playbackState.collectAsStateWithLifecycle()
                 val archive by liveVm.archiveState.collectAsStateWithLifecycle()
 
@@ -444,6 +463,10 @@ private fun SignedInShell(
                     isNodeMode = liveVm.isNodeMode,
                     state = playback,
                     archiveState = archive,
+                    recent = recent,
+                    onRefreshEvents = recentVm::refresh,
+                    onPlayEvent = liveVm::playEvent,
+                    onSaveEvent = recentVm::saveEventBitmap,
                     onBack = { navController.popBackStack() },
                     onAttachSurface = liveVm::attachSurface,
                     onQuality = liveVm::setQuality,
@@ -572,7 +595,7 @@ private fun IrisFloatingNavIsland(
                         scaleY = stretchScaleY
                     }
                     .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                    .background(MaterialTheme.colorScheme.primary),
             )
 
             Row(modifier = Modifier.fillMaxSize()) {
@@ -580,7 +603,7 @@ private fun IrisFloatingNavIsland(
                     val selected = index == activeIndex
                     val contentColor by animateColorAsState(
                         targetValue = if (selected) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
+                            MaterialTheme.colorScheme.onPrimary
                         } else {
                             MaterialTheme.colorScheme.onSurfaceVariant
                         },

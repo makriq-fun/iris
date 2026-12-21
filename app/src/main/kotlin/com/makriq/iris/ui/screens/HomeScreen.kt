@@ -21,26 +21,32 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Group
-import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material.icons.rounded.ViewAgenda
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.toShape
@@ -52,6 +58,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -79,25 +86,35 @@ import com.makriq.iris.data.SnapshotStore
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.components.CameraStatusBadge
 import com.makriq.iris.ui.components.ExpressiveStateView
-import kotlinx.coroutines.isActive
+import com.makriq.iris.ui.theme.LocalIrisSemantics
 import java.io.File
+import java.time.Instant
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+import kotlinx.coroutines.isActive
 
 @Composable
 fun HomeScreen(
     login: String,
     devices: List<CameraDevice>,
     statuses: Map<String, CameraReachability>,
+    recording: Set<String>,
     thumbVersions: Map<String, Long>,
     snapshots: SnapshotStore,
     refreshing: Boolean,
     onDraggingChange: (Boolean) -> Unit = {},
     onReorderCameras: (List<String>) -> Unit,
     onOpenCamera: (CameraDevice) -> Unit,
+    onEvents: (CameraDevice) -> Unit,
+    onArchive: (CameraDevice) -> Unit,
     onRefresh: () -> Unit,
     onOpenSettings: () -> Unit,
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
+    var grid by rememberSaveable { mutableStateOf(false) }
+    val online = devices.count { statuses[it.serial] == CameraReachability.ONLINE }
+    val offline = devices.count { statuses[it.serial] == CameraReachability.OFFLINE }
     val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
@@ -187,16 +204,29 @@ fun HomeScreen(
             .fillMaxSize()
             .nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            LargeTopAppBar(
+            TopAppBar(
                 title = {
-                    Text(
-                        text = "Камеры",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column {
+                        Text("Камеры", style = MaterialTheme.typography.headlineSmallEmphasized)
+                        if (devices.isNotEmpty()) {
+                            Text(
+                                "В сети $online из ${devices.size}" + if (offline > 0) "  ·  Не в сети $offline" else "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 },
                 actions = {
-                    IconButton(onClick = onRefresh, enabled = !refreshing) {
+                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = { grid = !grid }) {
+                        Icon(
+                            if (grid) Icons.Rounded.ViewAgenda else Icons.Rounded.GridView,
+                            if (grid) "Показать списком" else "Показать сеткой",
+                        )
+                    }
+                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefresh, enabled = !refreshing) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
                     Surface(
@@ -241,6 +271,32 @@ fun HomeScreen(
                     onAction = onRefresh,
                     modifier = Modifier.padding(top = 32.dp),
                 )
+            } else if (grid) {
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(2),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(
+                        start = 12.dp, end = 12.dp, top = 10.dp,
+                        bottom = bottomBarPadding.calculateBottomPadding() + 16.dp,
+                    ),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    items(devices, key = { it.serial }) { device ->
+                        val file = snapshots.thumbnailFile(device.serial)
+                        CameraCard(
+                            device = device,
+                            status = statuses[device.serial] ?: CameraReachability.CHECKING,
+                            recording = device.serial in recording,
+                            thumbnailFile = file.takeIf { it.exists() },
+                            thumbnailVersion = thumbVersions[device.serial] ?: file.lastModified(),
+                            compact = true,
+                            onClick = { onOpenCamera(device) },
+                            onEvents = { onEvents(device) },
+                            onArchive = { onArchive(device) },
+                        )
+                    }
+                }
             } else {
                 LazyColumn(
                     state = listState,
@@ -297,8 +353,11 @@ fun HomeScreen(
                         CameraCard(
                             device = device,
                             status = reachability,
+                            recording = device.serial in recording,
                             thumbnailFile = thumbFile.takeIf { it.exists() },
                             thumbnailVersion = thumbVersion,
+                            onEvents = { onEvents(device) },
+                            onArchive = { onArchive(device) },
                             isDragged = isDragged,
                             dragOffsetY = if (isDragged) draggedOffset else 0f,
                             onClick = { onOpenCamera(device) },
@@ -315,15 +374,19 @@ fun HomeScreen(
 private fun CameraCard(
     device: CameraDevice,
     status: CameraReachability,
+    recording: Boolean,
     thumbnailFile: File?,
     thumbnailVersion: Long,
-    isDragged: Boolean,
-    dragOffsetY: Float,
+    compact: Boolean = false,
+    isDragged: Boolean = false,
+    dragOffsetY: Float = 0f,
+    onEvents: () -> Unit,
+    onArchive: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val cardShape = RoundedCornerShape(28.dp)
+    val cardShape = RoundedCornerShape(if (compact) 18.dp else 24.dp)
     val scale by animateFloatAsState(
         targetValue = if (isDragged) 1.03f else 1f,
         animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
@@ -360,9 +423,7 @@ private fun CameraCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9.5f)
-                    .padding(10.dp)
-                    .clip(RoundedCornerShape(20.dp))
+                    .aspectRatio(if (compact) 1.35f else 16f / 9f)
                     .background(
                         Brush.linearGradient(
                             listOf(
@@ -424,8 +485,25 @@ private fun CameraCard(
                         .padding(12.dp),
                 )
 
+                if (recording) {
+                    Surface(
+                        shape = CircleShape,
+                        color = LocalIrisSemantics.current.liveContainer,
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(Modifier.size(7.dp).background(LocalIrisSemantics.current.live, CircleShape))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Запись", color = LocalIrisSemantics.current.onLiveContainer, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+
                 // Shared access pill (top-end, only if shared)
-                if (device.shared) {
+                if (device.shared && !compact) {
                     Surface(
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
@@ -454,41 +532,38 @@ private fun CameraCard(
                 }
             }
 
-            // Footer with camera title & expressive CTA
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 18.dp, end = 14.dp, top = 4.dp, bottom = 14.dp),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = if (compact) 12.dp else 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
                     Text(
-                        text = device.name,
-                        style = MaterialTheme.typography.titleLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                        device.name,
+                        style = if (compact) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMediumEmphasized,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Spacer(Modifier.height(2.dp))
+                    val caption = remember(thumbnailVersion, thumbnailFile) {
+                        if (thumbnailFile == null) "Нет снимка" else {
+                            val time = Instant.ofEpochMilli(thumbnailVersion).atZone(ZoneId.systemDefault())
+                            (if (compact) "" else "Сохранено · ") + time.format(DateTimeFormatter.ofPattern("dd.MM HH:mm"))
+                        }
+                    }
                     Text(
-                        text = if (device.shared) "Доступ по приглашению" else "Моё устройство",
+                        caption,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(Modifier.width(12.dp))
-                FilledTonalButton(
-                    onClick = onClick,
-                    shapes = ButtonDefaults.shapes(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                ) {
-                    Icon(
-                        Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text("Эфир")
+                if (!compact) {
+                    FilledTonalIconButton(shapes = IconButtonDefaults.shapes(), onClick = onEvents) {
+                        Icon(Icons.Rounded.Notifications, "События · ${device.name}")
+                    }
+                    FilledTonalIconButton(shapes = IconButtonDefaults.shapes(), onClick = onArchive) {
+                        Icon(Icons.Rounded.History, "Архив · ${device.name}")
+                    }
                 }
             }
         }

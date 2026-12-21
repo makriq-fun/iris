@@ -1,18 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
     <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#23263A" />
-      <stop offset="100%" stop-color="#11121A" />
+      <stop offset="0%" stop-color="#26363B" />
+      <stop offset="100%" stop-color="#0D1214" />
     </linearGradient>
     <radialGradient id="glow" cx="50%" cy="45%" r="55%">
-      <stop offset="0%" stop-color="#C8BFFF" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#C8BFFF" stop-opacity="0" />
+      <stop offset="0%" stop-color="#59DBC9" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#59DBC9" stop-opacity="0" />
     </radialGradient>
   </defs>
-  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)" stroke="#333545" stroke-width="2" />
+  <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#bg)" stroke="#323C40" stroke-width="2" />
   <rect x="4" y="4" width="120" height="120" rx="30" fill="url(#glow)" />
-  <circle cx="64" cy="64" r="34" stroke="#C8BFFF" stroke-width="5.5" />
-  <circle cx="64" cy="64" r="22.5" stroke="#7CDAC4" stroke-width="4.5" />
-  <circle cx="64" cy="64" r="11.5" fill="#C8BFFF" />
+  <circle cx="64" cy="64" r="34" stroke="#59DBC9" stroke-width="5.5" />
+  <circle cx="64" cy="64" r="22.5" stroke="#A6C9FF" stroke-width="4.5" />
+  <circle cx="64" cy="64" r="11.5" fill="#59DBC9" />
   <circle cx="69" cy="59" r="3.2" fill="#FFFFFF" />
 </svg>

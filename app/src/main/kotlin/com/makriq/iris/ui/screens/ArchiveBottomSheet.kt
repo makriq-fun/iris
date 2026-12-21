@@ -1,5 +1,6 @@
 package com.makriq.iris.ui.screens
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
@@ -36,6 +38,7 @@ import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
@@ -43,16 +46,22 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
 import com.makriq.iris.media.ArchiveItem
 import com.makriq.iris.ui.ArchiveUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
 import com.makriq.iris.ui.components.segmentedItemShape
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -93,7 +102,7 @@ fun ArchiveBottomSheet(
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = if (state.isNodeArchive) "Архив сервера" else "Архив SD-карты",
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.headlineSmallEmphasized,
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                     Text(
@@ -110,7 +119,7 @@ fun ArchiveBottomSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-                IconButton(onClick = onDismiss) {
+                IconButton(shapes = IconButtonDefaults.shapes(), onClick = onDismiss) {
                     Icon(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "Закрыть",
@@ -168,6 +177,13 @@ fun ArchiveBottomSheet(
                 }
             }
 
+            var hour by remember(state.day, state.pinnedOnly) { mutableStateOf<Int?>(null) }
+            val byHour = remember(state.recordings) { recordingsByHour(state.recordings) }
+            val selected = hour?.takeIf { it in byHour }
+            val recordings = selected?.let { byHour.getValue(it).map(ClipSpan::clip) } ?: state.recordings
+            if (!state.pinnedOnly && !state.loading && state.error == null && byHour.isNotEmpty()) {
+                ArchiveHours(byHour, selected) { hour = it }
+            }
             Spacer(Modifier.height(12.dp))
 
             Box(
@@ -214,7 +230,7 @@ fun ArchiveBottomSheet(
                             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
                         ) {
                             itemsIndexed(
-                                items = state.recordings,
+                                items = recordings,
                                 key = { idx, item ->
                                     "${item.nodeRecordingId ?: item.entry.fileName}_${item.entry.startTime}_$idx"
                                 },
@@ -226,14 +242,84 @@ fun ArchiveBottomSheet(
                                         state.downloadingId == item.nodeRecordingId,
                                     pinning = item.nodeRecordingId != null &&
                                         state.pinningId == item.nodeRecordingId,
-                                    shape = segmentedItemShape(idx, state.recordings.size),
+                                    shape = segmentedItemShape(idx, recordings.size),
                                     onClick = { onPlay(item) },
                                     onTogglePin = { onTogglePin(item) },
                                     onDownload = { onDownload(item) },
                                 )
-                                if (idx < state.recordings.lastIndex) {
+                                if (idx < recordings.lastIndex) {
                                     Spacer(Modifier.height(3.dp))
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+internal data class ClipSpan(val start: Int, val end: Int, val clip: ArchiveItem)
+
+internal fun recordingsByHour(items: List<ArchiveItem>): Map<Int, List<ClipSpan>> {
+    val hours = mutableMapOf<Int, MutableList<ClipSpan>>()
+    for (clip in items) {
+        val clock = clip.entry.startTime.substringAfter(' ')
+        val start = runCatching { LocalTime.parse(clock).toSecondOfDay() }.getOrNull() ?: continue
+        val end = start + clip.entry.durationSeconds.coerceIn(1, 86400 - start)
+        for (hour in start / 3600..(end - 1) / 3600) {
+            val base = hour * 3600
+            hours.getOrPut(hour) { mutableListOf() }.add(
+                ClipSpan((start - base).coerceAtLeast(0), (end - base).coerceAtMost(3600), clip),
+            )
+        }
+    }
+    return hours
+}
+
+@Composable
+private fun ArchiveHours(
+    hours: Map<Int, List<ClipSpan>>,
+    selected: Int?,
+    onSelect: (Int?) -> Unit,
+) {
+    val list = rememberLazyListState()
+    androidx.compose.runtime.LaunchedEffect(hours) {
+        list.scrollToItem(((selected ?: hours.keys.max()) - 2).coerceAtLeast(0))
+    }
+    val colors = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        FilterChip(selected = selected == null, onClick = { onSelect(null) }, label = { Text("Сутки") })
+        Spacer(Modifier.width(10.dp))
+        LazyRow(state = list, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            items(24) { hour ->
+                val spans = hours[hour].orEmpty()
+                Surface(
+                    onClick = { onSelect(if (selected == hour) null else hour) },
+                    enabled = spans.isNotEmpty(),
+                    shape = MaterialTheme.shapes.small,
+                    color = if (selected == hour) colors.primaryContainer else colors.surfaceContainerHigh,
+                ) {
+                    Column(Modifier.width(76.dp).padding(8.dp)) {
+                        Text(
+                            "%02d:00".format(hour),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (spans.isEmpty()) colors.outline else colors.onSurface,
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape)) {
+                            drawRect(colors.outlineVariant)
+                            for (span in spans) {
+                                val color = when (span.clip.triggerKind?.lowercase()) {
+                                    "human", "face" -> colors.tertiary
+                                    "vehicle" -> colors.secondary
+                                    else -> colors.primary
+                                }
+                                drawRect(
+                                    color,
+                                    Offset(size.width * span.start / 3600f, 0f),
+                                    Size((size.width * (span.end - span.start) / 3600f).coerceAtLeast(2f), size.height),
+                                )
                             }
                         }
                     }

@@ -17,7 +17,7 @@ class SettingsRepository(context: Context) {
     private val _theme = MutableStateFlow(readTheme())
     val theme: StateFlow<ThemeMode> = _theme.asStateFlow()
 
-    private val _dynamicColor = MutableStateFlow(prefs.getBoolean(KEY_DYNAMIC, true))
+    private val _dynamicColor = MutableStateFlow(prefs.getBoolean(KEY_DYNAMIC, false))
     val dynamicColor: StateFlow<Boolean> = _dynamicColor.asStateFlow()
 
     private val _quality = MutableStateFlow(readQuality())

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Face
@@ -41,18 +42,20 @@ import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LargeTopAppBar
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
@@ -90,27 +93,36 @@ import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.EventsUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
 import com.makriq.iris.ui.components.segmentedItemShape
-import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun EventsScreen(
     devices: List<CameraDevice>,
     state: EventsUiState,
-    onSelectCamera: (String) -> Unit,
+    onSelectCamera: (String?) -> Unit,
     onSelectFilter: (EventKind?) -> Unit,
     onRefresh: () -> Unit,
     onSaveBitmap: suspend (Bitmap) -> Boolean,
     onOpenEventVideo: (serial: String, recordingId: String, seekMs: Long) -> Unit = { _, _, _ -> },
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var openedEvent by remember { mutableStateOf<AlarmEvent?>(null) }
 
+    var chooseDate by remember { mutableStateOf(false) }
+    var dayFilter by remember(state.selectedSerial) { mutableStateOf<LocalDate?>(null) }
+    val days = remember(state.events) {
+        state.events.mapNotNull { parseEventDay(it.timeText) }.distinct().sortedDescending()
+    }
+    val selectedDay = dayFilter?.takeIf { it in days }
+    val visible = remember(state.events, state.selectedFilter, selectedDay) {
+        state.visibleEvents.filter { selectedDay == null || parseEventDay(it.timeText) == selectedDay }
+    }
     val filterOptions = remember {
         listOf(
             null to "Все",
@@ -127,10 +139,40 @@ fun EventsScreen(
             .fillMaxSize()
             .nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            LargeTopAppBar(
-                title = { Text("События") },
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("События", style = MaterialTheme.typography.headlineSmallEmphasized)
+                        if (selectedDay != null) {
+                            Text(formatDayHeader(selectedDay), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
                 actions = {
-                    IconButton(onClick = onRefresh, enabled = !state.refreshing) {
+                    Box {
+                        IconButton(shapes = IconButtonDefaults.shapes(), onClick = { chooseDate = true }, enabled = days.isNotEmpty()) {
+                            Icon(Icons.Rounded.DateRange, "Выбрать дату")
+                        }
+                        DropdownMenu(expanded = chooseDate, onDismissRequest = { chooseDate = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Все даты") },
+                                onClick = {
+                                    dayFilter = null
+                                    chooseDate = false
+                                },
+                            )
+                            days.forEach { day ->
+                                DropdownMenuItem(
+                                    text = { Text(formatDayHeader(day)) },
+                                    onClick = {
+                                        dayFilter = day
+                                        chooseDate = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefresh, enabled = !state.refreshing) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
                 },
@@ -163,6 +205,13 @@ fun EventsScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
+                        item {
+                            FilterChip(
+                                selected = state.selectedSerial == null,
+                                onClick = { onSelectCamera(null) },
+                                label = { Text("Все камеры") },
+                            )
+                        }
                         items(devices, key = { it.serial }) { cam ->
                             FilterChip(
                                 selected = state.selectedSerial == cam.serial,
@@ -208,14 +257,14 @@ fun EventsScreen(
                         )
                     }
 
-                    state.visibleEvents.isEmpty() -> {
+                    visible.isEmpty() -> {
                         ExpressiveStateView(
                             icon = Icons.Rounded.NotificationsNone,
                             title = if (state.selectedFilter == null) "Пока тихо" else "Ничего не найдено",
                             detail = if (state.selectedFilter == null) {
-                                "За последнюю неделю камера не присылала уведомлений о событиях."
+                                "Нет недавних событий."
                             } else {
-                                "Событий выбранного типа за неделю нет. Попробуйте сбросить фильтр."
+                                "Событий выбранного типа нет. Попробуйте сбросить фильтр."
                             },
                             actionLabel = if (state.selectedFilter != null) "Показать все" else null,
                             onAction = if (state.selectedFilter != null) {
@@ -227,8 +276,15 @@ fun EventsScreen(
                     }
 
                     else -> {
-                        val grouped = remember(state.visibleEvents) {
-                            state.visibleEvents.groupBy { parseEventDay(it.timeText) }
+                        if (state.failedCameras > 0) {
+                            Text(
+                                "Не удалось обновить камеры · ${state.failedCameras}",
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                        }
+                        val grouped = remember(visible) {
+                            visible.groupBy { parseEventDay(it.timeText) }
                         }
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
@@ -250,10 +306,13 @@ fun EventsScreen(
                                 }
                                 itemsIndexed(
                                     items = dayEvents,
-                                    key = { index, event -> "${event.id}_${event.timeText}_$index" },
+                                    key = { index, event -> "${event.serial}_${event.id}_${event.timeText}_$index" },
                                 ) { idx, event ->
                                     EventRow(
                                         event = event,
+                                        subtitle = if (state.selectedSerial == null) {
+                                            devices.find { it.serial == event.serial }?.name
+                                        } else null,
                                         shape = segmentedItemShape(idx, dayEvents.size),
                                         onClick = { openedEvent = event },
                                         onOpenVideo = event.recordingId?.let { recId ->
@@ -306,9 +365,10 @@ fun EventsScreen(
 }
 
 @Composable
-private fun EventRow(
+internal fun EventRow(
     event: AlarmEvent,
     shape: androidx.compose.ui.graphics.Shape,
+    subtitle: String? = null,
     onClick: () -> Unit,
     onOpenVideo: (() -> Unit)? = null,
 ) {
@@ -325,7 +385,7 @@ private fun EventRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 92.dp, height = 70.dp)
+                    .size(width = 108.dp, height = 76.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                 contentAlignment = Alignment.Center,
@@ -356,11 +416,19 @@ private fun EventRow(
             Column(Modifier.weight(1f)) {
                 Text(
                     text = eventKindTitle(event.kind),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMediumEmphasized,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (subtitle != null) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Spacer(Modifier.height(2.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -382,6 +450,7 @@ private fun EventRow(
 
             if (onOpenVideo != null) {
                 FilledTonalIconButton(
+                    shapes = IconButtonDefaults.shapes(),
                     onClick = onOpenVideo,
                     modifier = Modifier.size(38.dp),
                 ) {
@@ -404,7 +473,7 @@ private fun EventRow(
 
 /** Genuine full-screen Dialog with pinch-to-zoom and Save-to-Gallery action. */
 @Composable
-private fun EventPhotoDialog(
+internal fun EventPhotoDialog(
     event: AlarmEvent,
     onDismiss: () -> Unit,
     onOpenVideo: (() -> Unit)? = null,
@@ -487,7 +556,7 @@ private fun EventPhotoDialog(
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = eventKindTitle(event.kind),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         color = Color.White,
                     )
                     Text(
