@@ -347,7 +347,7 @@ fun LoginScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            FilledTonalButton(
+                            Button(
                                 onClick = openQrScanner,
                                 shapes = ButtonDefaults.shapes(),
                                 modifier = Modifier

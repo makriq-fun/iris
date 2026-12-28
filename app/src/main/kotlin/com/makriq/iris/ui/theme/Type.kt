@@ -45,6 +45,18 @@ val OnestFontFamily = FontFamily(
 )
 
 val IrisTypography = Typography(
+    headlineSmallEmphasized = TextStyle(
+        fontFamily = OnestFontFamily,
+        fontWeight = FontWeight.ExtraBold,
+        fontSize = 24.sp,
+        lineHeight = 32.sp,
+    ),
+    titleMediumEmphasized = TextStyle(
+        fontFamily = OnestFontFamily,
+        fontWeight = FontWeight.Bold,
+        fontSize = 16.sp,
+        lineHeight = 24.sp,
+    ),
     displayLarge = TextStyle(
         fontFamily = OnestFontFamily,
         fontWeight = FontWeight.Bold,

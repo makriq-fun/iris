@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,18 +20,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Person
@@ -38,34 +40,42 @@ import androidx.compose.material.icons.rounded.Pets
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sensors
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
-import androidx.compose.material3.LargeTopAppBar
+import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.toShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -89,31 +99,39 @@ import com.makriq.iris.protocol.alarm.EventKind
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.EventsUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
-import com.makriq.iris.ui.components.segmentedItemShape
-import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 fun EventsScreen(
     devices: List<CameraDevice>,
     state: EventsUiState,
-    onSelectCamera: (String) -> Unit,
+    onSelectCamera: (String?) -> Unit,
     onSelectFilter: (EventKind?) -> Unit,
     onRefresh: () -> Unit,
     onSaveBitmap: suspend (Bitmap) -> Boolean,
     onOpenEventVideo: (serial: String, recordingId: String, seekMs: Long) -> Unit = { _, _, _ -> },
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
-    val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
+    val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     var openedEvent by remember { mutableStateOf<AlarmEvent?>(null) }
 
+    var chooseDate by remember { mutableStateOf(false) }
+    var dayFilter by remember(state.selectedSerial) { mutableStateOf<LocalDate?>(null) }
+    val days = remember(state.events) {
+        state.events.mapNotNull { parseEventDay(it.timeText) }.distinct().sortedDescending()
+    }
+    val selectedDay = dayFilter?.takeIf { it in days }
+    val visible = remember(state.events, state.selectedFilter, selectedDay) {
+        state.visibleEvents.filter { selectedDay == null || parseEventDay(it.timeText) == selectedDay }
+    }
     val filterOptions = remember {
         listOf(
-            null to "Все",
+            null to "Все типы",
             EventKind.HUMAN to "Люди",
             EventKind.MOTION to "Движение",
             EventKind.VEHICLE to "Авто",
@@ -127,10 +145,40 @@ fun EventsScreen(
             .fillMaxSize()
             .nestedScroll(scrollBehavior.nestedScrollConnection),
         topBar = {
-            LargeTopAppBar(
-                title = { Text("События") },
+            TopAppBar(
+                title = {
+                    Column {
+                        Text("События", style = MaterialTheme.typography.headlineSmallEmphasized)
+                        if (selectedDay != null) {
+                            Text(formatDayHeader(selectedDay), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                },
                 actions = {
-                    IconButton(onClick = onRefresh, enabled = !state.refreshing) {
+                    Box {
+                        IconButton(shapes = IconButtonDefaults.shapes(), onClick = { chooseDate = true }, enabled = days.isNotEmpty()) {
+                            Icon(Icons.Rounded.DateRange, "Выбрать дату")
+                        }
+                        DropdownMenu(expanded = chooseDate, onDismissRequest = { chooseDate = false }) {
+                            DropdownMenuItem(
+                                text = { Text("Все даты") },
+                                onClick = {
+                                    dayFilter = null
+                                    chooseDate = false
+                                },
+                            )
+                            days.forEach { day ->
+                                DropdownMenuItem(
+                                    text = { Text(formatDayHeader(day)) },
+                                    onClick = {
+                                        dayFilter = day
+                                        chooseDate = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefresh, enabled = !state.refreshing) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
                 },
@@ -157,38 +205,27 @@ fun EventsScreen(
                 .padding(top = innerPadding.calculateTopPadding()),
         ) {
             Column(Modifier.fillMaxSize()) {
-                // Camera selector — horizontally scrollable, all cameras accessible
-                if (devices.size > 1) {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        items(devices, key = { it.serial }) { cam ->
-                            FilterChip(
-                                selected = state.selectedSerial == cam.serial,
-                                onClick = { onSelectCamera(cam.serial) },
-                                label = { Text(cam.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                }
-
-                // Event type filter chips
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp),
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    items(filterOptions, key = { it.second }) { (kind, label) ->
-                        FilterChip(
-                            selected = state.selectedFilter == kind,
-                            onClick = { onSelectFilter(kind) },
-                            label = { Text(label) },
+                    if (devices.size > 1) {
+                        EventFilterMenu(
+                            icon = Icons.Rounded.Videocam,
+                            selected = state.selectedSerial,
+                            options = listOf(null to "Все камеры") + devices.map { it.serial to it.name },
+                            onSelect = onSelectCamera,
+                            modifier = Modifier.weight(1f),
                         )
                     }
+                    EventFilterMenu(
+                        icon = state.selectedFilter?.let { eventKindIcon(it) } ?: Icons.Rounded.Tune,
+                        selected = state.selectedFilter,
+                        options = filterOptions,
+                        onSelect = onSelectFilter,
+                        modifier = Modifier.weight(1f),
+                    )
                 }
-
-                Spacer(Modifier.height(8.dp))
 
                 when {
                     state.loading -> {
@@ -208,14 +245,14 @@ fun EventsScreen(
                         )
                     }
 
-                    state.visibleEvents.isEmpty() -> {
+                    visible.isEmpty() -> {
                         ExpressiveStateView(
                             icon = Icons.Rounded.NotificationsNone,
                             title = if (state.selectedFilter == null) "Пока тихо" else "Ничего не найдено",
                             detail = if (state.selectedFilter == null) {
-                                "За последнюю неделю камера не присылала уведомлений о событиях."
+                                "Нет недавних событий."
                             } else {
-                                "Событий выбранного типа за неделю нет. Попробуйте сбросить фильтр."
+                                "Событий выбранного типа нет. Попробуйте сбросить фильтр."
                             },
                             actionLabel = if (state.selectedFilter != null) "Показать все" else null,
                             onAction = if (state.selectedFilter != null) {
@@ -227,8 +264,15 @@ fun EventsScreen(
                     }
 
                     else -> {
-                        val grouped = remember(state.visibleEvents) {
-                            state.visibleEvents.groupBy { parseEventDay(it.timeText) }
+                        if (state.failedCameras > 0) {
+                            Text(
+                                "Не удалось обновить камеры · ${state.failedCameras}",
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                            )
+                        }
+                        val grouped = remember(visible) {
+                            visible.groupBy { parseEventDay(it.timeText) }
                         }
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
@@ -250,11 +294,15 @@ fun EventsScreen(
                                 }
                                 itemsIndexed(
                                     items = dayEvents,
-                                    key = { index, event -> "${event.id}_${event.timeText}_$index" },
+                                    key = { index, event -> "${event.serial}_${event.id}_${event.timeText}_$index" },
                                 ) { idx, event ->
                                     EventRow(
                                         event = event,
-                                        shape = segmentedItemShape(idx, dayEvents.size),
+                                        subtitle = if (state.selectedSerial == null) {
+                                            devices.find { it.serial == event.serial }?.name
+                                        } else null,
+                                        timeline = true,
+                                        shape = MaterialTheme.shapes.large,
                                         onClick = { openedEvent = event },
                                         onOpenVideo = event.recordingId?.let { recId ->
                                             val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
@@ -266,7 +314,7 @@ fun EventsScreen(
                                         },
                                     )
                                     if (idx < dayEvents.lastIndex) {
-                                        Spacer(Modifier.height(3.dp))
+                                        Spacer(Modifier.height(14.dp))
                                     }
                                 }
                             }
@@ -306,13 +354,135 @@ fun EventsScreen(
 }
 
 @Composable
-private fun EventRow(
+private fun <T> EventFilterMenu(
+    icon: ImageVector,
+    selected: T?,
+    options: List<Pair<T?, String>>,
+    onSelect: (T?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val label = options.firstOrNull { it.first == selected }?.second ?: options.first().second
+    val colors = MaterialTheme.colorScheme
+    Box(modifier) {
+        FilledTonalButton(
+            onClick = { expanded = true },
+            modifier = Modifier.fillMaxWidth(),
+            shapes = ButtonDefaults.shapes(),
+            colors = ButtonDefaults.filledTonalButtonColors(
+                containerColor = if (selected == null) colors.surfaceContainerHigh else colors.primaryContainer,
+                contentColor = if (selected == null) colors.onSurface else colors.onPrimaryContainer,
+            ),
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+        ) {
+            Icon(icon, null, Modifier.size(20.dp), tint = if (selected == null) colors.primary else colors.onPrimaryContainer)
+            Spacer(Modifier.width(8.dp))
+            Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(20.dp))
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            options.forEach { (value, title) ->
+                DropdownMenuItem(
+                    text = { Text(title) },
+                    trailingIcon = {
+                        if (selected == value) Icon(Icons.Rounded.Check, "Выбрано", tint = colors.primary)
+                    },
+                    onClick = {
+                        expanded = false
+                        onSelect(value)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventImage(event: AlarmEvent, modifier: Modifier) {
+    AsyncImage(
+        model = ImageRequest.Builder(LocalContext.current)
+            .data(event.imageUrl)
+            .memoryCacheKey(event.stableImageKey)
+            .diskCacheKey(event.stableImageKey)
+            .crossfade(true)
+            .build(),
+        contentDescription = eventKindTitle(event.kind),
+        contentScale = ContentScale.Crop,
+        modifier = modifier,
+    )
+}
+
+@Composable
+internal fun EventRow(
     event: AlarmEvent,
     shape: androidx.compose.ui.graphics.Shape,
+    subtitle: String? = null,
+    timeline: Boolean = false,
     onClick: () -> Unit,
     onOpenVideo: (() -> Unit)? = null,
 ) {
-    val context = LocalContext.current
+    if (timeline) {
+        Row(Modifier.fillMaxWidth()) {
+            val scheme = MaterialTheme.colorScheme
+            val (accent, ink) = when (event.kind) {
+                EventKind.HUMAN, EventKind.FACE -> scheme.primary to scheme.onPrimary
+                EventKind.VEHICLE -> scheme.tertiaryContainer to scheme.onTertiaryContainer
+                else -> scheme.secondaryContainer to scheme.onSecondaryContainer
+            }
+            Column(Modifier.width(58.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Box(
+                    Modifier.size(44.dp)
+                        .clip(if (event.kind == EventKind.HUMAN) MaterialShapes.Cookie7Sided.toShape() else CircleShape)
+                        .background(accent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(eventKindIcon(event.kind), null, tint = ink)
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    extractClock(event.timeText).take(5),
+                    style = MaterialTheme.typography.labelLarge.copy(fontFeatureSettings = "tnum"),
+                )
+                Spacer(Modifier.height(10.dp))
+                Box(Modifier.width(2.dp).height(64.dp).background(scheme.outlineVariant, CircleShape))
+            }
+            Spacer(Modifier.width(10.dp))
+            Surface(
+                onClick = onClick,
+                shape = shape,
+                color = scheme.surfaceContainerHigh,
+                modifier = Modifier.weight(1f),
+            ) {
+                Box(Modifier.fillMaxWidth().aspectRatio(1.78f)) {
+                    if (event.imageUrl.isNotBlank()) {
+                        EventImage(event, Modifier.fillMaxSize())
+                    } else {
+                        Icon(eventKindIcon(event.kind), null, Modifier.align(Alignment.Center).size(48.dp))
+                    }
+                    Box(Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(0.25f to Color.Transparent, 1f to Color.Black.copy(alpha = 0.88f)),
+                    ))
+                    Row(
+                        Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text(eventKindTitle(event.kind), color = Color.White, style = MaterialTheme.typography.titleMediumEmphasized)
+                            if (subtitle != null) {
+                                Text(subtitle, color = Color.White, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (onOpenVideo != null) {
+                            FilledIconButton(onClick = onOpenVideo, shapes = IconButtonDefaults.shapes()) {
+                                Icon(Icons.Rounded.PlayArrow, "Смотреть видео")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return
+    }
     Surface(
         onClick = onClick,
         shape = shape,
@@ -325,7 +495,7 @@ private fun EventRow(
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 92.dp, height = 70.dp)
+                    .size(width = 108.dp, height = 76.dp)
                     .clip(RoundedCornerShape(16.dp))
                     .background(MaterialTheme.colorScheme.surfaceContainerHighest),
                 contentAlignment = Alignment.Center,
@@ -337,17 +507,7 @@ private fun EventRow(
                     modifier = Modifier.size(24.dp),
                 )
                 if (event.imageUrl.isNotBlank()) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context)
-                            .data(event.imageUrl)
-                            .memoryCacheKey(event.stableImageKey)
-                            .diskCacheKey(event.stableImageKey)
-                            .crossfade(true)
-                            .build(),
-                        contentDescription = eventKindTitle(event.kind),
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize(),
-                    )
+                    EventImage(event, Modifier.fillMaxSize())
                 }
             }
 
@@ -356,11 +516,19 @@ private fun EventRow(
             Column(Modifier.weight(1f)) {
                 Text(
                     text = eventKindTitle(event.kind),
-                    style = MaterialTheme.typography.titleMedium,
+                    style = MaterialTheme.typography.titleMediumEmphasized,
                     color = MaterialTheme.colorScheme.onSurface,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (subtitle != null) {
+                    Text(
+                        subtitle,
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Spacer(Modifier.height(2.dp))
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -382,6 +550,7 @@ private fun EventRow(
 
             if (onOpenVideo != null) {
                 FilledTonalIconButton(
+                    shapes = IconButtonDefaults.shapes(),
                     onClick = onOpenVideo,
                     modifier = Modifier.size(38.dp),
                 ) {
@@ -404,7 +573,7 @@ private fun EventRow(
 
 /** Genuine full-screen Dialog with pinch-to-zoom and Save-to-Gallery action. */
 @Composable
-private fun EventPhotoDialog(
+internal fun EventPhotoDialog(
     event: AlarmEvent,
     onDismiss: () -> Unit,
     onOpenVideo: (() -> Unit)? = null,
@@ -487,7 +656,7 @@ private fun EventPhotoDialog(
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = eventKindTitle(event.kind),
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleMediumEmphasized,
                         color = Color.White,
                     )
                     Text(

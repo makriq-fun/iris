@@ -77,6 +77,10 @@ class LiveViewModel(
     fun togglePlayPause() = player.togglePlayPause()
     fun cyclePlaybackSpeed() = player.cyclePlaybackSpeed()
     fun seekTo(positionMs: Long) = player.seekTo(positionMs)
+    fun playEvent(recordingId: String, offsetMs: Long) {
+        player.open(serial, playbackState.value.quality, recordingId, offsetMs)
+    }
+
     fun playNextArchive() = player.playNextArchive()
     fun clearInfoMessage() = player.clearInfoMessage()
     fun retry() = player.retry()

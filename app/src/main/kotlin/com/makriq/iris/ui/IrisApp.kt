@@ -2,39 +2,33 @@ package com.makriq.iris.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Notifications
@@ -52,22 +46,23 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -93,10 +88,10 @@ import com.makriq.iris.ui.screens.LiveScreen
 import com.makriq.iris.ui.screens.LoginScreen
 import com.makriq.iris.ui.screens.SettingsScreen
 import com.makriq.iris.ui.theme.IrisTheme
-import kotlinx.coroutines.launch
-import kotlinx.serialization.Serializable
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
+import kotlinx.serialization.Serializable
 
 @Serializable
 private data object MainTabsDest
@@ -106,6 +101,7 @@ private data class LiveDest(
     val serial: String,
     val recordingId: String? = null,
     val seekMs: Long = 0L,
+    val openArchive: Boolean = false,
 )
 
 private data class TopTab(
@@ -341,12 +337,21 @@ private fun SignedInShell(
                             devices = orderedDevices,
                             statuses = statuses,
                             thumbVersions = thumbVersions,
+                            recording = nodeState?.nodeCameras?.filterValues { it.recordingActive }?.keys.orEmpty(),
                             snapshots = container.snapshots,
                             refreshing = refreshing,
                             onDraggingChange = { isDraggingCamera = it },
                             onReorderCameras = appVm::setCameraOrder,
                             onOpenCamera = { device ->
                                 navController.navigate(LiveDest(serial = device.serial))
+                            },
+                            onEvents = { device ->
+                                eventsVm.selectFilter(null)
+                                eventsVm.selectCamera(device.serial)
+                                scrollToTab(1)
+                            },
+                            onArchive = { device ->
+                                navController.navigate(LiveDest(serial = device.serial, openArchive = true))
                             },
                             onRefresh = appVm::refreshDevicesAndStatuses,
                             onOpenSettings = { scrollToTab(2) },
@@ -423,6 +428,9 @@ private fun SignedInShell(
                     return@composable
                 }
 
+                LaunchedEffect(liveVm) {
+                    if (dest.openArchive) liveVm.openArchive()
+                }
                 val liveLifecycle = LocalLifecycleOwner.current
                 DisposableEffect(liveLifecycle, liveVm) {
                     val observer = LifecycleEventObserver { _, event ->
@@ -436,6 +444,11 @@ private fun SignedInShell(
                     onDispose { liveLifecycle.lifecycle.removeObserver(observer) }
                 }
 
+                val recentVm: EventsViewModel = viewModel(
+                    viewModelStoreOwner = entry,
+                    factory = EventsViewModel.factory(container),
+                )
+                val recent by recentVm.uiState.collectAsStateWithLifecycle()
                 val playback by liveVm.playbackState.collectAsStateWithLifecycle()
                 val archive by liveVm.archiveState.collectAsStateWithLifecycle()
 
@@ -444,6 +457,11 @@ private fun SignedInShell(
                     isNodeMode = liveVm.isNodeMode,
                     state = playback,
                     archiveState = archive,
+                    recent = recent,
+                    onEnsureEvents = { recentVm.ensureCameraLoaded(device.serial) },
+                    onRefreshEvents = recentVm::refresh,
+                    onPlayEvent = liveVm::playEvent,
+                    onSaveEvent = recentVm::saveEventBitmap,
                     onBack = { navController.popBackStack() },
                     onAttachSurface = liveVm::attachSurface,
                     onQuality = liveVm::setQuality,
@@ -525,10 +543,7 @@ private fun SignedInShell(
     }
 }
 
-/**
- * Floating M3 Expressive navigation capsule with a live sliding pill synchronized
- * 1:1 with HorizontalPager swipe gestures and spring tab switches.
- */
+/** The selected destination expands continuously as the pager moves. */
 @Composable
 private fun IrisFloatingNavIsland(
     tabs: List<TopTab>,
@@ -537,96 +552,62 @@ private fun IrisFloatingNavIsland(
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    // Subtle kinetic stretch while the pill glides between slots (0 at rest, peaks mid-swipe).
-    val frac = abs(sliderPosition - sliderPosition.roundToInt()).coerceIn(0f, 0.5f) * 2f
-    val stretchScaleX = 1f + frac * 0.08f
-    val stretchScaleY = 1f - frac * 0.04f
-
+    val colors = MaterialTheme.colorScheme
     Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(68.dp),
+        modifier = modifier.widthIn(max = 296.dp).fillMaxWidth(),
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        tonalElevation = 6.dp,
-        shadowElevation = 10.dp,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+        color = colors.surfaceContainerHigh,
+        shadowElevation = 6.dp,
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(6.dp),
+        Row(
+            Modifier.selectableGroup().padding(6.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            val density = LocalDensity.current
-            val slotWidth = maxWidth / tabs.size
-            val slotWidthPx = with(density) { slotWidth.toPx() }
-
-            // Live-tracked sliding pill behind the tabs
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset((sliderPosition * slotWidthPx).roundToInt(), 0) }
-                    .width(slotWidth)
-                    .fillMaxHeight()
-                    .graphicsLayer {
-                        scaleX = stretchScaleX
-                        scaleY = stretchScaleY
-                    }
-                    .clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.secondaryContainer),
-            )
-
-            Row(modifier = Modifier.fillMaxSize()) {
-                tabs.forEachIndexed { index, tab ->
-                    val selected = index == activeIndex
-                    val contentColor by animateColorAsState(
-                        targetValue = if (selected) {
-                            MaterialTheme.colorScheme.onSecondaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        animationSpec = MaterialTheme.motionScheme.defaultEffectsSpec(),
-                        label = "tabColor$index",
+            tabs.forEachIndexed { index, tab ->
+                val selected = index == activeIndex
+                val progress = (1f - abs(sliderPosition - index)).coerceIn(0f, 1f)
+                val labelFraction = ((progress - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                val tint = lerp(colors.onSurfaceVariant, colors.onPrimaryContainer, progress)
+                Row(
+                    modifier = Modifier
+                        .weight(1f + 1.4f * progress)
+                        .height(48.dp)
+                        .clip(CircleShape)
+                        .background(lerp(colors.surfaceContainerHigh, colors.primaryContainer, progress))
+                        .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(index) })
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Icon(
+                        imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
+                        contentDescription = if (selected) null else tab.label,
+                        tint = tint,
+                        modifier = Modifier.size(24.dp),
                     )
-                    val iconScale by animateFloatAsState(
-                        targetValue = if (selected) 1.08f else 0.96f,
-                        animationSpec = MaterialTheme.motionScheme.fastSpatialSpec(),
-                        label = "tabIconScale$index",
-                    )
-                    val interaction = remember { MutableInteractionSource() }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .clickable(
-                                interactionSource = interaction,
-                                indication = ripple(bounded = true),
-                                role = Role.Tab,
-                                onClick = { onSelect(index) },
-                            ),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                    ) {
-                        Icon(
-                            imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
-                            contentDescription = tab.label,
-                            tint = contentColor,
+                    if (labelFraction > 0f) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .size(22.dp)
-                                .graphicsLayer {
-                                    scaleX = iconScale
-                                    scaleY = iconScale
-                                },
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = tab.label,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = contentColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                                .clipToBounds()
+                                .layout { measurable, constraints ->
+                                    val placeable = measurable.measure(constraints)
+                                    val width = (placeable.width * labelFraction).roundToInt()
+                                    layout(width, placeable.height) {
+                                        placeable.placeRelative(0, 0)
+                                    }
+                                }
+                                .graphicsLayer { alpha = labelFraction },
+                        ) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                tab.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tint,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

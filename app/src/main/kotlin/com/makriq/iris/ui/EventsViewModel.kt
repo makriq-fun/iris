@@ -13,18 +13,25 @@ import com.makriq.iris.protocol.alarm.AlarmClient
 import com.makriq.iris.protocol.alarm.AlarmEvent
 import com.makriq.iris.protocol.alarm.EventKind
 import com.makriq.iris.protocol.ams.ServiceCode
+import java.time.LocalDateTime
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import java.time.LocalDateTime
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 
 data class EventsUiState(
     val selectedSerial: String? = null,
     val selectedFilter: EventKind? = null,
     val events: List<AlarmEvent> = emptyList(),
+    val failedCameras: Int = 0,
     val loading: Boolean = false,
     val refreshing: Boolean = false,
     val error: AppError? = null,
@@ -44,35 +51,31 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
     private var fetchJob: Job? = null
 
     fun ensureInitialized(defaultSerial: String?) {
-        if (_uiState.value.selectedSerial != null || defaultSerial == null) return
-        selectCamera(defaultSerial)
+        if (fetchJob != null || defaultSerial == null) return
+        selectCamera(null)
     }
 
-    fun selectCamera(serial: String) {
+    fun ensureCameraLoaded(serial: String) {
+        if (fetchJob != null && _uiState.value.selectedSerial == serial) return
+        selectCamera(serial)
+    }
+
+    fun selectCamera(serial: String?) {
         if (_uiState.value.selectedSerial == serial && _uiState.value.events.isNotEmpty()) return
-        _uiState.update { it.copy(selectedSerial = serial, error = null) }
-        loadEvents(serial = serial, isRefresh = false)
+        _uiState.update { EventsUiState(selectedSerial = serial, selectedFilter = it.selectedFilter) }
+        loadEvents(serial, isRefresh = false)
     }
 
     fun selectFilter(kind: EventKind?) {
         _uiState.update { it.copy(selectedFilter = kind) }
     }
 
-    fun refresh() {
-        val serial = _uiState.value.selectedSerial
-            ?: when (val st = container.account.state.value) {
-                is AccountState.SignedIn -> st.devices.firstOrNull()?.serial
-                is AccountState.NodeSignedIn -> st.devices.firstOrNull()?.serial
-                else -> null
-            }
-            ?: return
-        loadEvents(serial = serial, isRefresh = true)
-    }
+    fun refresh() = loadEvents(_uiState.value.selectedSerial, isRefresh = true)
 
     suspend fun saveEventBitmap(bitmap: Bitmap): Boolean =
         container.snapshots.saveToGallery(bitmap, namePrefix = "iris_event") != null
 
-    private fun loadEvents(serial: String, isRefresh: Boolean) {
+    private fun loadEvents(serial: String?, isRefresh: Boolean) {
         fetchJob?.cancel()
         fetchJob = viewModelScope.launch {
             _uiState.update {
@@ -82,68 +85,76 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
                     error = null,
                 )
             }
-            val result = runCatching {
-                val node = container.account.currentNodeClient
-                if (node != null) {
-                    node.fetchEvents(serial = serial, limit = 80).map { dto ->
-                        val kind = runCatching { EventKind.valueOf(dto.kind.uppercase()) }
-                            .getOrElse { AlarmClient.classify(dto.rawEvent) }
-                        val parsedTime = runCatching {
-                            LocalDateTime.parse(dto.timeText, AlarmClient.TIME_FORMAT)
-                        }.getOrNull()
-                        AlarmEvent(
-                            id = dto.id,
-                            timeText = dto.timeText,
-                            time = parsedTime,
-                            kind = kind,
-                            rawEvent = dto.rawEvent,
-                            channel = dto.channel,
-                            imageUrl = if (dto.hasImage) node.eventImageUrl(dto.imagePath) else "",
-                            deviceUt = 0L,
-                            deviceTz = "",
-                            serial = dto.serial.ifBlank { serial },
-                            epochMs = dto.epochMs,
-                            recordingId = dto.recordingId,
-                            recordingOffsetSeconds = dto.recordingOffsetSeconds,
-                        )
-                    }
-                } else {
-                    val fresh = container.account.ensureFreshDevice(serial, force = isRefresh)
-                        ?: error("Камера не найдена")
-                    val pms = fresh.code(ServiceCode.PMS)
-                        ?: error("У камеры отсутствует код сервиса событий")
-                    val now = LocalDateTime.now()
-                    container.alarm.query(
-                        serial = fresh.serial,
-                        pmsCode = pms,
-                        ownerId = fresh.ownerId,
-                        from = now.minusDays(7),
-                        to = now,
-                        pageSize = 60,
-                    )
-                }
+            val targets = if (serial != null) listOf(serial) else when (val account = container.account.state.value) {
+                is AccountState.SignedIn -> account.devices.map { it.serial }
+                is AccountState.NodeSignedIn -> account.devices.map { it.serial }
+                else -> emptyList()
             }
-            result.fold(
-                onSuccess = { list ->
-                    _uiState.update {
-                        it.copy(
-                            events = list,
-                            loading = false,
-                            refreshing = false,
-                            error = null,
-                        )
+            val permits = Semaphore(3)
+            val results = coroutineScope {
+                targets.map { target ->
+                    async {
+                        permits.withPermit {
+                            runCatching { fetchCamera(target, isRefresh) }.also { ensureActive() }
+                        }
                     }
-                },
-                onFailure = { err ->
-                    _uiState.update {
-                        it.copy(
-                            loading = false,
-                            refreshing = false,
-                            error = err.toAppError(),
-                        )
-                    }
-                },
-            )
+                }.awaitAll()
+            }
+            ensureActive()
+            val failed = results.count { it.isFailure }
+            val events = results.flatMap { it.getOrNull().orEmpty() }
+                .sortedByDescending { it.time }
+            _uiState.update {
+                it.copy(
+                    events = if (failed > 0 && failed == results.size) it.events else events,
+                    failedCameras = failed,
+                    loading = false,
+                    refreshing = false,
+                    error = if (events.isEmpty()) results.firstNotNullOfOrNull { it.exceptionOrNull() }?.toAppError() else null,
+                )
+            }
+        }
+    }
+
+    private suspend fun fetchCamera(serial: String, isRefresh: Boolean): List<AlarmEvent> {
+        val node = container.account.currentNodeClient
+        return if (node != null) {
+            node.fetchEvents(serial = serial, limit = 80).map { dto ->
+                val kind = runCatching { EventKind.valueOf(dto.kind.uppercase()) }
+                    .getOrElse { AlarmClient.classify(dto.rawEvent) }
+                val parsedTime = runCatching {
+                    LocalDateTime.parse(dto.timeText, AlarmClient.TIME_FORMAT)
+                }.getOrNull()
+                AlarmEvent(
+                    id = dto.id,
+                    timeText = dto.timeText,
+                    time = parsedTime,
+                    kind = kind,
+                    rawEvent = dto.rawEvent,
+                    channel = dto.channel,
+                    imageUrl = if (dto.hasImage) node.eventImageUrl(dto.imagePath) else "",
+                    deviceUt = 0L,
+                    deviceTz = "",
+                    serial = dto.serial.ifBlank { serial },
+                    epochMs = dto.epochMs,
+                    recordingId = dto.recordingId,
+                    recordingOffsetSeconds = dto.recordingOffsetSeconds,
+                )
+            }
+        } else {
+            val fresh = container.account.ensureFreshDevice(serial, force = isRefresh)
+                ?: error("Камера не найдена")
+            val pms = fresh.code(ServiceCode.PMS)
+                ?: error("У камеры отсутствует код сервиса событий")
+            val now = LocalDateTime.now()
+            container.alarm.query(
+                serial = fresh.serial,
+                pmsCode = pms,
+                ownerId = fresh.ownerId,
+                from = now.minusDays(7),
+                to = now,
+                pageSize = 60,
+            ).map { it.copy(serial = serial) }
         }
     }
 

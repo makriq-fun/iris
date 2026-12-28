@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -26,11 +27,14 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -44,6 +48,7 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.ControlCamera
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.History
@@ -54,9 +59,11 @@ import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
+import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonColors
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -112,14 +119,17 @@ import androidx.core.view.WindowInsetsControllerCompat
 import com.makriq.iris.media.ArchiveItem
 import com.makriq.iris.media.PlayPhase
 import com.makriq.iris.media.PlaybackState
+import com.makriq.iris.protocol.alarm.AlarmEvent
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.rps.StreamQuality
 import com.makriq.iris.ui.ArchiveUiState
+import com.makriq.iris.ui.EventsUiState
 import com.makriq.iris.ui.components.LiveBadge
+import com.makriq.iris.ui.components.segmentedItemShape
+import java.time.LocalDate
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import java.time.LocalDate
 
 private enum class LensViewMode(val label: String) {
     BOTH("Обе"),
@@ -133,6 +143,11 @@ fun LiveScreen(
     isNodeMode: Boolean,
     state: PlaybackState,
     archiveState: ArchiveUiState,
+    recent: EventsUiState,
+    onEnsureEvents: () -> Unit = {},
+    onRefreshEvents: () -> Unit,
+    onPlayEvent: (String, Long) -> Unit,
+    onSaveEvent: suspend (Bitmap) -> Boolean,
     onBack: () -> Unit,
     onAttachSurface: (Surface?) -> Unit,
     onQuality: (StreamQuality) -> Unit,
@@ -165,6 +180,8 @@ fun LiveScreen(
     val textureRef = remember { arrayOfNulls<TextureView>(1) }
     val surfaceRef = remember { arrayOfNulls<Surface>(1) }
 
+    var showStats by remember { mutableStateOf(false) }
+    var photo by remember { mutableStateOf<AlarmEvent?>(null) }
     var showPtz by remember { mutableStateOf(false) }
     var isFullscreen by remember { mutableStateOf(false) }
     var fullscreenControlsVisible by remember { mutableStateOf(true) }
@@ -381,7 +398,7 @@ fun LiveScreen(
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 text = device.name,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleMediumEmphasized,
                                 color = Color.White,
                             )
                             Spacer(Modifier.weight(1f))
@@ -433,203 +450,293 @@ fun LiveScreen(
                 }
             }
         } else {
-            Column(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .statusBarsPadding()
                     .navigationBarsPadding(),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 8.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Назад",
-                            tint = MaterialTheme.colorScheme.onBackground,
-                        )
-                    }
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = device.name,
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            text = when (val phase = state.phase) {
-                                is PlayPhase.Streaming -> if (state.isLive) {
-                                    "Прямой эфир"
-                                } else {
-                                    "Архив · ${state.recording?.startTime?.substringAfter(' ').orEmpty()}"
-                                }
-                                is PlayPhase.Connecting -> phase.stage
-                                is PlayPhase.PlaybackFinished -> "Запись завершена"
-                                is PlayPhase.Paused -> "Пауза"
-                                is PlayPhase.Failed -> "Ошибка подключения"
-                                PlayPhase.Idle -> "Подготовка"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (state.phase is PlayPhase.Streaming && state.isLive) {
-                        LiveBadge()
-                    } else if (!state.isLive) {
-                        FilledTonalButton(
-                            onClick = onReturnToLive,
-                            shapes = ButtonDefaults.shapes(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                        ) {
-                            Text("В эфир", style = MaterialTheme.typography.labelMedium)
-                        }
-                    }
+                val useActionTiles = state.isLive && !state.isDualLensVertical && maxHeight >= 540.dp
+                val wideLive = useActionTiles && !showPtz
+                LaunchedEffect(wideLive, device.serial) {
+                    if (wideLive) onEnsureEvents()
                 }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                        .padding(horizontal = 14.dp)
-                        .clip(RoundedCornerShape(28.dp))
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    VideoViewportContainer(
-                        state = state,
-                        isNodeMode = isNodeMode,
-                        isFullscreen = false,
-                        onTap = {},
-                        onDoubleTap = {
-                            if (userScale > 1.1f) {
-                                userScale = 1f
-                                userOffset = Offset.Zero
-                            } else {
-                                userScale = 2.2f
-                            }
-                        },
-                        onTransform = { pan, zoom ->
-                            val next = (userScale * zoom).coerceIn(1f, 4f)
-                            userScale = next
-                            userOffset = if (next > 1.02f) userOffset + pan else Offset.Zero
-                        },
-                        onQuality = onQuality,
-                        onRetry = onRetry,
-                        onReturnToLive = onReturnToLive,
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        sharedTexture(effectiveAspect, lensMode, state.isDualLensVertical, false)
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = state.isDualLensVertical && state.phase is PlayPhase.Streaming,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                ) {
+                val viewport = if (wideLive) {
+                    Modifier.heightIn(max = maxHeight * 0.48f).aspectRatio(effectiveAspect ?: (16f / 9f))
+                } else null
+                Column(Modifier.fillMaxSize()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 24.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                            .padding(start = 8.dp, end = 16.dp, top = 8.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        LensViewMode.entries.forEachIndexed { idx, mode ->
-                            val shapes = when (idx) {
-                                0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
-                                LensViewMode.entries.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
-                                else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
-                            }
-                            FilledTonalToggleButton(
-                                checked = lensMode == mode,
-                                onCheckedChange = { if (it) lensMode = mode },
-                                shapes = shapes,
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                        IconButton(shapes = IconButtonDefaults.shapes(), onClick = onBack) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Назад",
+                                tint = MaterialTheme.colorScheme.onBackground,
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = device.name,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = when (val phase = state.phase) {
+                                    is PlayPhase.Streaming -> if (state.isLive) {
+                                        "Прямой эфир"
+                                    } else {
+                                        "Архив · ${state.recording?.startTime?.substringAfter(' ').orEmpty()}"
+                                    }
+                                    is PlayPhase.Connecting -> phase.stage
+                                    is PlayPhase.PlaybackFinished -> "Запись завершена"
+                                    is PlayPhase.Paused -> "Пауза"
+                                    is PlayPhase.Failed -> "Ошибка подключения"
+                                    PlayPhase.Idle -> "Подготовка"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        if (state.phase is PlayPhase.Streaming && state.isLive) {
+                            LiveBadge()
+                        } else if (!state.isLive) {
+                            FilledTonalButton(
+                                onClick = onReturnToLive,
+                                shapes = ButtonDefaults.shapes(),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                             ) {
-                                Text(mode.label, style = MaterialTheme.typography.labelLarge)
+                                Text("В эфир", style = MaterialTheme.typography.labelMedium)
                             }
                         }
                     }
-                }
 
-                AnimatedVisibility(
-                    visible = state.isSeekable && !state.isLive && state.durationMs > 0L,
-                    enter = fadeIn() + expandVertically(),
-                    exit = fadeOut() + shrinkVertically(),
-                ) {
-                    NodeSeekBar(
-                        positionMs = state.positionMs,
-                        durationMs = state.durationMs,
-                        isPaused = state.isMediaPaused,
-                        playbackSpeed = state.playbackSpeed,
-                        isPinned = state.isCurrentPinned,
-                        hasNextArchive = state.hasNextArchive,
-                        onTogglePlayPause = onTogglePlayPause,
-                        onCycleSpeed = onCycleSpeed,
-                        onSeekTo = onSeekTo,
-                        onPlayNext = onPlayNextArchive,
-                        onTogglePin = {
-                            scope.launch {
-                                val confirmed = onToggleCurrentPin()
-                                if (confirmed != null) {
-                                    snackbar.showSnackbar(
-                                        if (confirmed) "Запись закреплена (защищена от удаления)" else "Запись откреплена",
-                                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .then(viewport ?: Modifier.weight(1f))
+                            .clip(RoundedCornerShape(20.dp))
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        VideoViewportContainer(
+                            state = state,
+                            isNodeMode = isNodeMode,
+                            isFullscreen = false,
+                            showStats = showStats,
+                            onTap = { showStats = !showStats },
+                            onDoubleTap = {
+                                if (userScale > 1.1f) {
+                                    userScale = 1f
+                                    userOffset = Offset.Zero
+                                } else {
+                                    userScale = 2.2f
+                                }
+                            },
+                            onTransform = { pan, zoom ->
+                                val next = (userScale * zoom).coerceIn(1f, 4f)
+                                userScale = next
+                                userOffset = if (next > 1.02f) userOffset + pan else Offset.Zero
+                            },
+                            onQuality = onQuality,
+                            onRetry = onRetry,
+                            onReturnToLive = onReturnToLive,
+                            modifier = Modifier.fillMaxSize(),
+                        ) {
+                            sharedTexture(effectiveAspect, lensMode, state.isDualLensVertical, false)
+                        }
+                        if (useActionTiles && state.phase is PlayPhase.Streaming) {
+                            IconButton(
+                                onClick = { isFullscreen = true },
+                                shapes = IconButtonDefaults.shapes(),
+                                colors = IconButtonDefaults.iconButtonColors(
+                                    containerColor = Color.Black.copy(alpha = 0.55f),
+                                    contentColor = Color.White,
+                                ),
+                                modifier = Modifier.align(Alignment.BottomStart).padding(8.dp),
+                            ) {
+                                Icon(Icons.Rounded.Fullscreen, "Во весь экран")
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = state.isDualLensVertical && state.phase is PlayPhase.Streaming,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+                        ) {
+                            LensViewMode.entries.forEachIndexed { idx, mode ->
+                                val shapes = when (idx) {
+                                    0 -> ButtonGroupDefaults.connectedLeadingButtonShapes()
+                                    LensViewMode.entries.lastIndex -> ButtonGroupDefaults.connectedTrailingButtonShapes()
+                                    else -> ButtonGroupDefaults.connectedMiddleButtonShapes()
+                                }
+                                FilledTonalToggleButton(
+                                    checked = lensMode == mode,
+                                    onCheckedChange = { if (it) lensMode = mode },
+                                    shapes = shapes,
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                                ) {
+                                    Text(mode.label, style = MaterialTheme.typography.labelLarge)
                                 }
                             }
-                        },
-                        onDownload = {
-                            scope.launch {
-                                val ok = onSaveCurrentNodeRecording()
-                                snackbar.showSnackbar(
-                                    if (ok) "Видео сохранено в Movies/Iris" else "Не удалось сохранить видео",
-                                )
+                        }
+                    }
+
+                    AnimatedVisibility(
+                        visible = state.isSeekable && !state.isLive && state.durationMs > 0L,
+                        enter = fadeIn() + expandVertically(),
+                        exit = fadeOut() + shrinkVertically(),
+                    ) {
+                        NodeSeekBar(
+                            positionMs = state.positionMs,
+                            durationMs = state.durationMs,
+                            isPaused = state.isMediaPaused,
+                            playbackSpeed = state.playbackSpeed,
+                            isPinned = state.isCurrentPinned,
+                            hasNextArchive = state.hasNextArchive,
+                            onTogglePlayPause = onTogglePlayPause,
+                            onCycleSpeed = onCycleSpeed,
+                            onSeekTo = onSeekTo,
+                            onPlayNext = onPlayNextArchive,
+                            onTogglePin = {
+                                scope.launch {
+                                    val confirmed = onToggleCurrentPin()
+                                    if (confirmed != null) {
+                                        snackbar.showSnackbar(
+                                            if (confirmed) "Запись закреплена (защищена от удаления)" else "Запись откреплена",
+                                        )
+                                    }
+                                }
+                            },
+                            onDownload = {
+                                scope.launch {
+                                    val ok = onSaveCurrentNodeRecording()
+                                    snackbar.showSnackbar(
+                                        if (ok) "Видео сохранено в Movies/Iris" else "Не удалось сохранить видео",
+                                    )
+                                }
+                            },
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (useActionTiles) {
+                            CameraActions(
+                                audioOn = state.audioOn,
+                                ptzOpen = showPtz,
+                                onAudio = onToggleAudio,
+                                onPhoto = takeSnapshot,
+                                onPtz = { showPtz = !showPtz },
+                                onArchive = onOpenArchive,
+                            )
+                        } else LiveFloatingToolbar(
+                            audioOn = state.audioOn,
+                            ptzOpen = showPtz,
+                            isFullscreen = false,
+                            isLive = state.isLive,
+                            onToggleAudio = onToggleAudio,
+                            onSnapshot = takeSnapshot,
+                            onTogglePtz = { showPtz = !showPtz },
+                            onOpenArchive = onOpenArchive,
+                            onToggleFullscreen = { isFullscreen = true },
+                        )
+                    }
+
+                    AnimatedVisibility(
+                        visible = showPtz && state.isLive,
+                        enter = fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()) +
+                            expandVertically(MaterialTheme.motionScheme.defaultSpatialSpec()),
+                        exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) +
+                            shrinkVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
+                    ) {
+                        PtzPad(
+                            active = state.ptzActive,
+                            onPtz = onPtz,
+                        )
+                    }
+
+                    if (wideLive) {
+                        Column(Modifier.weight(1f).padding(horizontal = 16.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("Последние события", style = MaterialTheme.typography.titleLarge, modifier = Modifier.weight(1f))
+                                IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefreshEvents, enabled = !recent.loading && !recent.refreshing) {
+                                    Icon(Icons.Rounded.Refresh, "Обновить события")
+                                }
+
                             }
-                        },
-                    )
+                            if (recent.events.isEmpty()) {
+                                Text(
+                                    when {
+                                        recent.loading || recent.refreshing -> "Загружаем события…"
+                                        recent.error != null -> recent.error.title
+                                        else -> "Нет недавних событий"
+                                    },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            } else {
+                                LazyColumn(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    itemsIndexed(
+                                        items = recent.events,
+                                        key = { index, event -> "${event.serial}_${event.id}_${event.timeText}_$index" },
+                                    ) { index, event ->
+                                        EventRow(
+                                            event = event,
+                                            subtitle = event.timeText.substringBefore(' '),
+                                            shape = segmentedItemShape(index, recent.events.size),
+                                            onClick = { photo = event },
+                                            onOpenVideo = event.recordingId?.let { id ->
+                                                { onPlayEvent(id, event.recordingOffsetSeconds * 1_000L) }
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
                 }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LiveFloatingToolbar(
-                        audioOn = state.audioOn,
-                        ptzOpen = showPtz,
-                        isFullscreen = false,
-                        isLive = state.isLive,
-                        onToggleAudio = onToggleAudio,
-                        onSnapshot = takeSnapshot,
-                        onTogglePtz = { showPtz = !showPtz },
-                        onOpenArchive = onOpenArchive,
-                        onToggleFullscreen = { isFullscreen = true },
-                    )
-                }
-
-                AnimatedVisibility(
-                    visible = showPtz,
-                    enter = fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()) +
-                        expandVertically(MaterialTheme.motionScheme.defaultSpatialSpec()),
-                    exit = fadeOut(MaterialTheme.motionScheme.fastEffectsSpec()) +
-                        shrinkVertically(MaterialTheme.motionScheme.fastSpatialSpec()),
-                ) {
-                    PtzPad(
-                        active = state.ptzActive,
-                        onPtz = onPtz,
-                    )
-                }
-
-                Spacer(Modifier.height(6.dp))
             }
         }
+    }
+
+    photo?.let { event ->
+        EventPhotoDialog(
+            event = event,
+            onDismiss = { photo = null },
+            onOpenVideo = event.recordingId?.let { id ->
+                {
+                    photo = null
+                    onPlayEvent(id, event.recordingOffsetSeconds * 1_000L)
+                }
+            },
+            onSave = { bitmap ->
+                scope.launch {
+                    val ok = onSaveEvent(bitmap)
+                    snackbar.showSnackbar(if (ok) "Фото сохранено" else "Не удалось сохранить фото")
+                }
+            },
+        )
     }
 
     if (archiveState.open) {
@@ -685,6 +792,7 @@ private fun applyLensTransform(tv: TextureView, mode: LensViewMode) {
 private fun VideoViewportContainer(
     state: PlaybackState,
     isNodeMode: Boolean = false,
+    showStats: Boolean = false,
     isFullscreen: Boolean,
     onTap: () -> Unit,
     onDoubleTap: () -> Unit,
@@ -739,7 +847,7 @@ private fun VideoViewportContainer(
                         append(it)
                     }
                 }
-                if (telemetryText.isNotEmpty()) {
+                if (showStats && telemetryText.isNotEmpty()) {
                     Surface(
                         shape = CircleShape,
                         color = Color.Black.copy(alpha = 0.52f),
@@ -843,7 +951,7 @@ private fun VideoViewportContainer(
                         is PlayPhase.Paused -> {
                             Text(
                                 text = "Воспроизведение на паузе",
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleMediumEmphasized,
                                 color = Color.White,
                             )
                             Spacer(Modifier.height(16.dp))
@@ -857,7 +965,7 @@ private fun VideoViewportContainer(
                             Spacer(Modifier.height(16.dp))
                             Text(
                                 text = (phase as? PlayPhase.Connecting)?.stage ?: "Подключение",
-                                style = MaterialTheme.typography.titleMedium,
+                                style = MaterialTheme.typography.titleMediumEmphasized,
                                 color = Color.White,
                                 textAlign = TextAlign.Center,
                             )
@@ -888,6 +996,73 @@ private fun QualityPill(label: String, selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
+private fun CameraActions(
+    audioOn: Boolean,
+    ptzOpen: Boolean,
+    onAudio: () -> Unit,
+    onPhoto: () -> Unit,
+    onPtz: () -> Unit,
+    onArchive: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        val colors = MaterialTheme.colorScheme
+        val neutral = ButtonDefaults.filledTonalButtonColors(
+            containerColor = colors.surfaceContainerHigh,
+            contentColor = colors.onSurface,
+        )
+        val selected = ButtonDefaults.filledTonalButtonColors(
+            containerColor = colors.primary,
+            contentColor = colors.onPrimary,
+        )
+        CameraAction(
+            if (audioOn) Icons.AutoMirrored.Rounded.VolumeUp else Icons.AutoMirrored.Rounded.VolumeOff,
+            if (audioOn) "Звук" else "Без звука",
+            if (audioOn) selected else neutral,
+            onAudio, Modifier.weight(1f),
+        )
+        CameraAction(Icons.Rounded.PhotoCamera, "Снимок", neutral, onPhoto, Modifier.weight(1f))
+        CameraAction(
+            Icons.Rounded.ControlCamera, "Поворот", if (ptzOpen) selected else neutral,
+            onPtz, Modifier.weight(1f),
+        )
+        CameraAction(
+            Icons.Rounded.History, "Архив",
+            ButtonDefaults.filledTonalButtonColors(
+                containerColor = colors.tertiaryContainer,
+                contentColor = colors.onTertiaryContainer,
+            ),
+            onArchive, Modifier.weight(1f),
+        )
+    }
+}
+
+@Composable
+private fun CameraAction(
+    icon: ImageVector,
+    label: String,
+    colors: ButtonColors,
+    onClick: () -> Unit,
+    modifier: Modifier,
+) {
+    FilledTonalButton(
+        onClick = onClick,
+        colors = colors,
+        shapes = ButtonDefaults.shapes(MaterialTheme.shapes.large, CircleShape),
+        modifier = modifier.height(80.dp),
+        contentPadding = PaddingValues(2.dp),
+    ) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(icon, null, Modifier.size(26.dp))
+            Spacer(Modifier.height(6.dp))
+            Text(label, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable
 private fun LiveFloatingToolbar(
     audioOn: Boolean,
     ptzOpen: Boolean,
@@ -906,6 +1081,7 @@ private fun LiveFloatingToolbar(
         modifier = modifier,
     ) {
         FilledIconToggleButton(
+            shapes = IconButtonDefaults.toggleableShapes(),
             checked = audioOn,
             onCheckedChange = { onToggleAudio() },
         ) {
@@ -915,12 +1091,13 @@ private fun LiveFloatingToolbar(
             )
         }
 
-        IconButton(onClick = onSnapshot) {
+        IconButton(shapes = IconButtonDefaults.shapes(), onClick = onSnapshot) {
             Icon(Icons.Rounded.PhotoCamera, contentDescription = "Снимок")
         }
 
         if (isLive) {
             FilledIconToggleButton(
+                shapes = IconButtonDefaults.toggleableShapes(),
                 checked = ptzOpen,
                 onCheckedChange = { onTogglePtz() },
             ) {
@@ -928,11 +1105,11 @@ private fun LiveFloatingToolbar(
             }
         }
 
-        IconButton(onClick = onOpenArchive) {
+        IconButton(shapes = IconButtonDefaults.shapes(), onClick = onOpenArchive) {
             Icon(Icons.Rounded.History, contentDescription = "Архив записей")
         }
 
-        IconButton(onClick = onToggleFullscreen) {
+        IconButton(shapes = IconButtonDefaults.shapes(), onClick = onToggleFullscreen) {
             Icon(
                 imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
                 contentDescription = if (isFullscreen) "Свернуть" else "Во весь экран",
@@ -1114,15 +1291,27 @@ private fun NodeSeekBar(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
             ) {
-                IconButton(onClick = onTogglePlayPause) {
+                IconButton(shapes = IconButtonDefaults.shapes(), onClick = { onSeekTo((positionMs - 10_000L).coerceAtLeast(0L)) }) {
+                    Icon(Icons.Rounded.Replay10, "Назад на 10 секунд")
+                }
+                IconButton(shapes = IconButtonDefaults.shapes(), onClick = onTogglePlayPause) {
                     Icon(
                         imageVector = if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
                         contentDescription = if (isPaused) "Воспроизвести" else "Пауза",
                     )
                 }
+                IconButton(shapes = IconButtonDefaults.shapes(), onClick = { onSeekTo((positionMs + 10_000L).coerceAtMost(safeDuration)) }) {
+                    Icon(Icons.Rounded.Forward10, "Вперёд на 10 секунд")
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (hasNextArchive) {
-                    IconButton(onClick = onPlayNext) {
+                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onPlayNext) {
                         Icon(
                             imageVector = Icons.Rounded.SkipNext,
                             contentDescription = "Следующая запись",
@@ -1141,7 +1330,7 @@ private fun NodeSeekBar(
                     )
                 }
                 Spacer(Modifier.weight(1f))
-                IconButton(onClick = onTogglePin) {
+                IconButton(shapes = IconButtonDefaults.shapes(), onClick = onTogglePin) {
                     Icon(
                         imageVector = if (isPinned) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,
                         contentDescription = if (isPinned) "Открепить" else "Закрепить",
@@ -1152,7 +1341,7 @@ private fun NodeSeekBar(
                         },
                     )
                 }
-                IconButton(onClick = onDownload) {
+                IconButton(shapes = IconButtonDefaults.shapes(), onClick = onDownload) {
                     Icon(
                         imageVector = Icons.Rounded.Download,
                         contentDescription = "Сохранить видео",
