@@ -182,7 +182,7 @@ fun ArchiveBottomSheet(
             val selected = hour?.takeIf { it in byHour }
             val recordings = selected?.let { byHour.getValue(it).map(ClipSpan::clip) } ?: state.recordings
             if (!state.pinnedOnly && !state.loading && state.error == null && byHour.isNotEmpty()) {
-                ArchiveHours(byHour, selected) { hour = it }
+                ArchiveHours(byHour, selected, state.day) { hour = it }
             }
             Spacer(Modifier.height(12.dp))
 
@@ -281,10 +281,11 @@ internal fun recordingsByHour(items: List<ArchiveItem>): Map<Int, List<ClipSpan>
 private fun ArchiveHours(
     hours: Map<Int, List<ClipSpan>>,
     selected: Int?,
+    scrollKey: Any,
     onSelect: (Int?) -> Unit,
 ) {
     val list = rememberLazyListState()
-    androidx.compose.runtime.LaunchedEffect(hours) {
+    androidx.compose.runtime.LaunchedEffect(scrollKey) {
         list.scrollToItem(((selected ?: hours.keys.max()) - 2).coerceAtLeast(0))
     }
     val colors = MaterialTheme.colorScheme
@@ -294,17 +295,23 @@ private fun ArchiveHours(
         LazyRow(state = list, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             items(24) { hour ->
                 val spans = hours[hour].orEmpty()
+                val isSelected = selected == hour
                 Surface(
-                    onClick = { onSelect(if (selected == hour) null else hour) },
+                    onClick = { onSelect(if (isSelected) null else hour) },
                     enabled = spans.isNotEmpty(),
                     shape = MaterialTheme.shapes.small,
-                    color = if (selected == hour) colors.primaryContainer else colors.surfaceContainerHigh,
+                    color = if (isSelected) colors.primaryContainer else colors.surfaceContainerHigh,
+                    contentColor = if (isSelected) colors.onPrimaryContainer else colors.onSurface,
                 ) {
                     Column(Modifier.width(76.dp).padding(8.dp)) {
                         Text(
                             "%02d:00".format(hour),
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (spans.isEmpty()) colors.outline else colors.onSurface,
+                            color = when {
+                                spans.isEmpty() -> colors.outline
+                                isSelected -> colors.onPrimaryContainer
+                                else -> colors.onSurface
+                            },
                         )
                         Spacer(Modifier.height(6.dp))
                         Canvas(Modifier.fillMaxWidth().height(8.dp).clip(CircleShape)) {

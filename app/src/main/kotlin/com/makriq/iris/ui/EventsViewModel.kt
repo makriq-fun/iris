@@ -55,6 +55,11 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
         selectCamera(null)
     }
 
+    fun ensureCameraLoaded(serial: String) {
+        if (fetchJob != null && _uiState.value.selectedSerial == serial) return
+        selectCamera(serial)
+    }
+
     fun selectCamera(serial: String?) {
         if (_uiState.value.selectedSerial == serial && _uiState.value.events.isNotEmpty()) return
         _uiState.update { EventsUiState(selectedSerial = serial, selectedFilter = it.selectedFilter) }

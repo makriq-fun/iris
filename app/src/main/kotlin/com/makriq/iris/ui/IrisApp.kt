@@ -57,9 +57,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
@@ -447,7 +449,6 @@ private fun SignedInShell(
                     factory = EventsViewModel.factory(container),
                 )
                 val recent by recentVm.uiState.collectAsStateWithLifecycle()
-                LaunchedEffect(recentVm) { recentVm.selectCamera(device.serial) }
                 val playback by liveVm.playbackState.collectAsStateWithLifecycle()
                 val archive by liveVm.archiveState.collectAsStateWithLifecycle()
 
@@ -457,6 +458,7 @@ private fun SignedInShell(
                     state = playback,
                     archiveState = archive,
                     recent = recent,
+                    onEnsureEvents = { recentVm.ensureCameraLoaded(device.serial) },
                     onRefreshEvents = recentVm::refresh,
                     onPlayEvent = liveVm::playEvent,
                     onSaveEvent = recentVm::saveEventBitmap,
@@ -552,7 +554,7 @@ private fun IrisFloatingNavIsland(
 ) {
     val colors = MaterialTheme.colorScheme
     Surface(
-        modifier = modifier.widthIn(max = 276.dp).fillMaxWidth(),
+        modifier = modifier.widthIn(max = 296.dp).fillMaxWidth(),
         shape = CircleShape,
         color = colors.surfaceContainerHigh,
         shadowElevation = 6.dp,
@@ -564,6 +566,7 @@ private fun IrisFloatingNavIsland(
             tabs.forEachIndexed { index, tab ->
                 val selected = index == activeIndex
                 val progress = (1f - abs(sliderPosition - index)).coerceIn(0f, 1f)
+                val labelFraction = ((progress - 0.35f) / 0.65f).coerceIn(0f, 1f)
                 val tint = lerp(colors.onSurfaceVariant, colors.onPrimaryContainer, progress)
                 Row(
                     modifier = Modifier
@@ -571,26 +574,40 @@ private fun IrisFloatingNavIsland(
                         .height(48.dp)
                         .clip(CircleShape)
                         .background(lerp(colors.surfaceContainerHigh, colors.primaryContainer, progress))
-                        .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(index) }),
+                        .selectable(selected = selected, role = Role.Tab, onClick = { onSelect(index) })
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.Center,
                 ) {
                     Icon(
                         imageVector = if (selected) tab.selectedIcon else tab.unselectedIcon,
                         contentDescription = if (selected) null else tab.label,
-                        tint = if (selected) colors.onPrimaryContainer else tint,
+                        tint = tint,
                         modifier = Modifier.size(24.dp),
                     )
-                    if (selected) {
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            tab.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.onPrimaryContainer,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.graphicsLayer { alpha = (progress * 2f - 1f).coerceIn(0f, 1f) },
-                        )
+                    if (labelFraction > 0f) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .clipToBounds()
+                                .layout { measurable, constraints ->
+                                    val placeable = measurable.measure(constraints)
+                                    val width = (placeable.width * labelFraction).roundToInt()
+                                    layout(width, placeable.height) {
+                                        placeable.placeRelative(0, 0)
+                                    }
+                                }
+                                .graphicsLayer { alpha = labelFraction },
+                        ) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                tab.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = tint,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
             }

@@ -144,6 +144,7 @@ fun LiveScreen(
     state: PlaybackState,
     archiveState: ArchiveUiState,
     recent: EventsUiState,
+    onEnsureEvents: () -> Unit = {},
     onRefreshEvents: () -> Unit,
     onPlayEvent: (String, Long) -> Unit,
     onSaveEvent: suspend (Bitmap) -> Boolean,
@@ -457,6 +458,9 @@ fun LiveScreen(
             ) {
                 val useActionTiles = state.isLive && !state.isDualLensVertical && maxHeight >= 540.dp
                 val wideLive = useActionTiles && !showPtz
+                LaunchedEffect(wideLive, device.serial) {
+                    if (wideLive) onEnsureEvents()
+                }
                 val viewport = if (wideLive) {
                     Modifier.heightIn(max = maxHeight * 0.48f).aspectRatio(effectiveAspect ?: (16f / 9f))
                 } else null
@@ -549,7 +553,7 @@ fun LiveScreen(
                         ) {
                             sharedTexture(effectiveAspect, lensMode, state.isDualLensVertical, false)
                         }
-                        if (useActionTiles) {
+                        if (useActionTiles && state.phase is PlayPhase.Streaming) {
                             IconButton(
                                 onClick = { isFullscreen = true },
                                 shapes = IconButtonDefaults.shapes(),
@@ -692,7 +696,10 @@ fun LiveScreen(
                                 )
                             } else {
                                 LazyColumn(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                    itemsIndexed(recent.events) { index, event ->
+                                    itemsIndexed(
+                                        items = recent.events,
+                                        key = { index, event -> "${event.serial}_${event.id}_${event.timeText}_$index" },
+                                    ) { index, event ->
                                         EventRow(
                                             event = event,
                                             subtitle = event.timeText.substringBefore(' '),
