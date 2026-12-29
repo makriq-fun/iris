@@ -101,6 +101,21 @@ class SettingsRepository(context: Context) {
         return created
     }
 
+    fun cameraVideoAspect(serial: String): Float? {
+        if (serial.isBlank()) return null
+        val key = KEY_CAMERA_ASPECT_PREFIX + serial
+        if (!prefs.contains(key)) return null
+        val value = prefs.getFloat(key, -1f)
+        return value.takeIf { it.isFinite() && it in MIN_VALID_ASPECT..MAX_VALID_ASPECT }
+    }
+
+    fun setCameraVideoAspect(serial: String, aspect: Float) {
+        if (serial.isBlank() || !aspect.isFinite() || aspect !in MIN_VALID_ASPECT..MAX_VALID_ASPECT) return
+        val existing = cameraVideoAspect(serial)
+        if (existing != null && kotlin.math.abs(existing - aspect) < 0.01f) return
+        prefs.edit().putFloat(KEY_CAMERA_ASPECT_PREFIX + serial, aspect).apply()
+    }
+
     private fun readTheme(): ThemeMode = runCatching {
         ThemeMode.valueOf(prefs.getString(KEY_THEME, ThemeMode.SYSTEM.name)!!)
     }.getOrDefault(ThemeMode.SYSTEM)
@@ -140,5 +155,8 @@ class SettingsRepository(context: Context) {
         private const val KEY_NOTIF_INSTANT = "notif_instant"
         private const val KEY_NOTIF_KINDS = "notif_kinds"
         private const val KEY_LAST_NOTIF_EPOCH_MS = "last_notif_epoch_ms"
+        private const val KEY_CAMERA_ASPECT_PREFIX = "camera_aspect_"
+        private const val MIN_VALID_ASPECT = 0.3f
+        private const val MAX_VALID_ASPECT = 4.0f
     }
 }

@@ -8,10 +8,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -24,7 +23,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Dns
@@ -34,6 +32,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.SdStorage
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -41,11 +40,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,6 +56,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
 import com.makriq.iris.media.ArchiveItem
+import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.ArchiveUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
 import com.makriq.iris.ui.components.segmentedItemShape
@@ -66,73 +66,68 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 @Composable
-fun ArchiveBottomSheet(
+internal fun ArchiveTabContent(
+    devices: List<CameraDevice>,
     state: ArchiveUiState,
+    days: List<LocalDate>,
+    onSelectCamera: (String) -> Unit,
     onSelectDay: (LocalDate) -> Unit,
     onSetPinnedOnly: (Boolean) -> Unit,
-    onPlay: (ArchiveItem) -> Unit,
+    onRefresh: () -> Unit,
+    onPlay: (serial: String, item: ArchiveItem, playlist: List<ArchiveItem>) -> Unit,
     onTogglePin: (ArchiveItem) -> Unit,
     onDownload: (ArchiveItem) -> Unit,
-    onRetry: () -> Unit,
-    onDismiss: () -> Unit,
+    bottomBarPadding: PaddingValues,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val days = remember(state.availableDays) {
-        val recent = (0L until 14L).map { LocalDate.now().minusDays(it) }
-        (recent + state.availableDays.keys).distinct().sortedDescending()
+    val activeSerial = state.selectedSerial ?: devices.firstOrNull()?.serial
+    val dayChipListState = rememberLazyListState()
+
+    LaunchedEffect(state.day, state.pinnedOnly, days) {
+        if (!state.pinnedOnly) {
+            val idx = days.indexOf(state.day)
+            if (idx >= 0) {
+                val offsetIndex = if (state.isNodeArchive) idx + 1 else idx
+                dayChipListState.animateScrollToItem((offsetIndex - 1).coerceAtLeast(0))
+            }
+        }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = MaterialTheme.colorScheme.onSurface,
+    PullToRefreshBox(
+        isRefreshing = state.refreshing,
+        onRefresh = onRefresh,
+        modifier = Modifier.fillMaxSize(),
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding(),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 20.dp, end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = if (state.isNodeArchive) "Архив сервера" else "Архив SD-карты",
-                        style = MaterialTheme.typography.headlineSmallEmphasized,
-                        color = MaterialTheme.colorScheme.onSurface,
-                    )
-                    Text(
-                        text = if (state.isNodeArchive) {
-                            if (state.pinnedOnly) {
-                                "Закреплённые записи не удаляются автоматически"
-                            } else {
-                                "Записи на сервере Iris Node"
-                            }
-                        } else {
-                            "Записи, сохранённые на камере"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                IconButton(shapes = IconButtonDefaults.shapes(), onClick = onDismiss) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Закрыть",
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        Column(Modifier.fillMaxSize()) {
+            if (devices.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                ) {
+                    EventFilterMenu(
+                        icon = Icons.Rounded.Videocam,
+                        selected = activeSerial,
+                        options = devices.map { it.serial to it.name },
+                        highlighted = false,
+                        onSelect = { serial -> if (serial != null) onSelectCamera(serial) },
+                        modifier = Modifier.fillMaxWidth(),
                     )
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
+            if (devices.isEmpty()) {
+                ExpressiveStateView(
+                    icon = Icons.Rounded.VideocamOff,
+                    title = "Камер пока нет",
+                    detail = "Добавьте камеру в аккаунт, чтобы просматривать её архив записей.",
+                    modifier = Modifier.fillMaxSize(),
+                )
+                return@Column
+            }
 
-            // Days & Pinned filter row
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp),
+                state = dayChipListState,
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 if (state.isNodeArchive) {
@@ -162,7 +157,7 @@ fun ArchiveBottomSheet(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(formatDayChip(date))
+                                Text(formatArchiveDayChip(date))
                                 if (hasRecordings) {
                                     Box(
                                         modifier = Modifier
@@ -177,79 +172,94 @@ fun ArchiveBottomSheet(
                 }
             }
 
-            var hour by remember(state.day, state.pinnedOnly) { mutableStateOf<Int?>(null) }
-            val byHour = remember(state.recordings) { recordingsByHour(state.recordings) }
-            val selected = hour?.takeIf { it in byHour }
-            val recordings = selected?.let { byHour.getValue(it).map(ClipSpan::clip) } ?: state.recordings
-            if (!state.pinnedOnly && !state.loading && state.error == null && byHour.isNotEmpty()) {
-                ArchiveHours(byHour, selected, state.day) { hour = it }
+            var hour by remember(state.selectedSerial, state.day, state.pinnedOnly) {
+                mutableStateOf<Int?>(null)
             }
-            Spacer(Modifier.height(12.dp))
+            val byHour = remember(state.recordings) { recordingsByHour(state.recordings) }
+            val selectedHour = hour?.takeIf { it in byHour }
+            val recordings = selectedHour?.let { byHour.getValue(it).map(ClipSpan::clip) } ?: state.recordings
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 260.dp, max = 460.dp),
-            ) {
-                when {
-                    state.loading -> {
-                        Box(Modifier.fillMaxWidth().height(240.dp), contentAlignment = Alignment.Center) {
-                            ContainedLoadingIndicator()
-                        }
+            if (!state.pinnedOnly && !state.loading && state.error == null && byHour.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                ArchiveHours(
+                    hours = byHour,
+                    selected = selectedHour,
+                    scrollKey = "${state.selectedSerial}_${state.day}",
+                    onSelect = { hour = it },
+                )
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            when {
+                state.loading -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        ContainedLoadingIndicator()
                     }
+                }
 
-                    state.error != null -> {
-                        ExpressiveStateView(
-                            icon = Icons.Rounded.CloudOff,
-                            title = state.error.title,
-                            detail = state.error.detail,
-                            isError = true,
-                            actionLabel = "Повторить",
-                            onAction = onRetry,
-                        )
-                    }
+                state.error != null && state.recordings.isEmpty() -> {
+                    ExpressiveStateView(
+                        icon = Icons.Rounded.CloudOff,
+                        title = state.error.title,
+                        detail = state.error.detail,
+                        isError = true,
+                        actionLabel = "Повторить",
+                        onAction = onRefresh,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
 
-                    state.recordings.isEmpty() -> {
-                        ExpressiveStateView(
-                            icon = when {
-                                state.pinnedOnly -> Icons.Outlined.BookmarkBorder
-                                state.isNodeArchive -> Icons.Rounded.Dns
-                                else -> Icons.Rounded.SdStorage
+                state.recordings.isEmpty() -> {
+                    ExpressiveStateView(
+                        icon = when {
+                            state.pinnedOnly -> Icons.Outlined.BookmarkBorder
+                            state.isNodeArchive -> Icons.Rounded.Dns
+                            else -> Icons.Rounded.SdStorage
+                        },
+                        title = if (state.pinnedOnly) "Нет закреплённых записей" else "Записей нет",
+                        detail = when {
+                            state.pinnedOnly -> "Нажмите на значок закладки у важного ролика, чтобы защитить его от автоудаления."
+                            state.isNodeArchive -> "За выбранный день на сервере Iris Node записей не найдено."
+                            else -> "За выбранный день на карте памяти камеры записей не найдено."
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+
+                else -> {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 4.dp,
+                            bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
+                        ),
+                    ) {
+                        itemsIndexed(
+                            items = recordings,
+                            key = { idx, item ->
+                                "${item.nodeRecordingId ?: item.entry.fileName}_${item.entry.startTime}_$idx"
                             },
-                            title = if (state.pinnedOnly) "Нет закреплённых записей" else "Записей нет",
-                            detail = when {
-                                state.pinnedOnly -> "Нажмите на значок закладки у важного ролика, чтобы защитить его от автоудаления."
-                                state.isNodeArchive -> "За выбранный день на сервере Iris Node записей не найдено."
-                                else -> "За выбранный день на карте памяти камеры записей не найдено."
-                            },
-                        )
-                    }
-
-                    else -> {
-                        LazyColumn(
-                            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = 20.dp),
-                        ) {
-                            itemsIndexed(
-                                items = recordings,
-                                key = { idx, item ->
-                                    "${item.nodeRecordingId ?: item.entry.fileName}_${item.entry.startTime}_$idx"
+                        ) { idx, item ->
+                            RecordingRow(
+                                item = item,
+                                showDate = state.pinnedOnly,
+                                downloading = item.nodeRecordingId != null &&
+                                    state.downloadingId == item.nodeRecordingId,
+                                pinning = item.nodeRecordingId != null &&
+                                    state.pinningId == item.nodeRecordingId,
+                                shape = segmentedItemShape(idx, recordings.size),
+                                onClick = {
+                                    val targetSerial = activeSerial ?: return@RecordingRow
+                                    onPlay(targetSerial, item, state.recordings)
                                 },
-                            ) { idx, item ->
-                                RecordingRow(
-                                    item = item,
-                                    showDate = state.pinnedOnly,
-                                    downloading = item.nodeRecordingId != null &&
-                                        state.downloadingId == item.nodeRecordingId,
-                                    pinning = item.nodeRecordingId != null &&
-                                        state.pinningId == item.nodeRecordingId,
-                                    shape = segmentedItemShape(idx, recordings.size),
-                                    onClick = { onPlay(item) },
-                                    onTogglePin = { onTogglePin(item) },
-                                    onDownload = { onDownload(item) },
-                                )
-                                if (idx < recordings.lastIndex) {
-                                    Spacer(Modifier.height(3.dp))
-                                }
+                                onTogglePin = { onTogglePin(item) },
+                                onDownload = { onDownload(item) },
+                            )
+                            if (idx < recordings.lastIndex) {
+                                Spacer(Modifier.height(3.dp))
                             }
                         }
                     }
@@ -285,12 +295,21 @@ private fun ArchiveHours(
     onSelect: (Int?) -> Unit,
 ) {
     val list = rememberLazyListState()
-    androidx.compose.runtime.LaunchedEffect(scrollKey) {
+    LaunchedEffect(scrollKey) {
         list.scrollToItem(((selected ?: hours.keys.max()) - 2).coerceAtLeast(0))
     }
     val colors = MaterialTheme.colorScheme
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-        FilterChip(selected = selected == null, onClick = { onSelect(null) }, label = { Text("Сутки") })
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FilterChip(
+            selected = selected == null,
+            onClick = { onSelect(null) },
+            label = { Text("Сутки") },
+        )
         Spacer(Modifier.width(10.dp))
         LazyRow(state = list, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             items(24) { hour ->
@@ -408,6 +427,7 @@ private fun RecordingRow(
             }
             if (item.isNodeRecording) {
                 IconButton(
+                    shapes = IconButtonDefaults.shapes(),
                     onClick = onTogglePin,
                     enabled = !pinning,
                 ) {
@@ -426,6 +446,7 @@ private fun RecordingRow(
                     }
                 }
                 IconButton(
+                    shapes = IconButtonDefaults.shapes(),
                     onClick = onDownload,
                     enabled = !downloading,
                 ) {
@@ -444,7 +465,7 @@ private fun RecordingRow(
     }
 }
 
-private fun formatDayChip(date: LocalDate): String {
+internal fun formatArchiveDayChip(date: LocalDate): String {
     val today = LocalDate.now()
     if (date == today) return "Сегодня"
     if (date == today.minusDays(1)) return "Вчера"

@@ -1,6 +1,10 @@
 package com.makriq.iris.ui.screens
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -32,7 +36,9 @@ import androidx.compose.material.icons.rounded.DateRange
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.NotificationsNone
 import androidx.compose.material.icons.rounded.Person
@@ -44,12 +50,14 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ButtonGroupDefaults
 import androidx.compose.material3.ContainedLoadingIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilledTonalToggleButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -79,10 +87,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -94,9 +104,11 @@ import coil3.request.SuccessResult
 import coil3.request.allowHardware
 import coil3.request.crossfade
 import coil3.toBitmap
+import com.makriq.iris.media.ArchiveItem
 import com.makriq.iris.protocol.alarm.AlarmEvent
 import com.makriq.iris.protocol.alarm.EventKind
 import com.makriq.iris.protocol.ams.CameraDevice
+import com.makriq.iris.ui.ArchiveUiState
 import com.makriq.iris.ui.EventsUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
 import java.time.LocalDate
@@ -104,15 +116,30 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.launch
 
+enum class HistorySection {
+    EVENTS,
+    ARCHIVE,
+}
+
 @Composable
 fun EventsScreen(
     devices: List<CameraDevice>,
     state: EventsUiState,
+    section: HistorySection = HistorySection.EVENTS,
+    onSelectSection: (HistorySection) -> Unit = {},
+    archiveState: ArchiveUiState = ArchiveUiState(),
     onSelectCamera: (String?) -> Unit,
     onSelectFilter: (EventKind?) -> Unit,
     onRefresh: () -> Unit,
     onSaveBitmap: suspend (Bitmap) -> Boolean,
     onOpenEventVideo: (serial: String, recordingId: String, seekMs: Long) -> Unit = { _, _, _ -> },
+    onSelectArchiveCamera: (String) -> Unit = {},
+    onSelectArchiveDay: (LocalDate) -> Unit = {},
+    onSetArchivePinnedOnly: (Boolean) -> Unit = {},
+    onRefreshArchive: () -> Unit = {},
+    onToggleArchivePin: suspend (ArchiveItem) -> Boolean = { false },
+    onSaveArchiveRecording: suspend (ArchiveItem) -> Boolean = { false },
+    onOpenArchiveRecording: (serial: String, item: ArchiveItem, playlist: List<ArchiveItem>) -> Unit = { _, _, _ -> },
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -129,6 +156,10 @@ fun EventsScreen(
     val visible = remember(state.events, state.selectedFilter, selectedDay) {
         state.visibleEvents.filter { selectedDay == null || parseEventDay(it.timeText) == selectedDay }
     }
+    val archiveDays = remember(archiveState.availableDays) {
+        val recent = (0L until 14L).map { LocalDate.now().minusDays(it) }
+        (recent + archiveState.availableDays.keys).distinct().sortedDescending()
+    }
     val filterOptions = remember {
         listOf(
             null to "Все типы",
@@ -140,6 +171,15 @@ fun EventsScreen(
         )
     }
 
+    val isRefreshing = when (section) {
+        HistorySection.EVENTS -> state.refreshing
+        HistorySection.ARCHIVE -> archiveState.refreshing
+    }
+    val hasDateChoices = when (section) {
+        HistorySection.EVENTS -> days.isNotEmpty()
+        HistorySection.ARCHIVE -> devices.isNotEmpty() && archiveDays.isNotEmpty()
+    }
+
     Scaffold(
         modifier = Modifier
             .fillMaxSize()
@@ -148,37 +188,96 @@ fun EventsScreen(
             TopAppBar(
                 title = {
                     Column {
-                        Text("События", style = MaterialTheme.typography.headlineSmallEmphasized)
-                        if (selectedDay != null) {
-                            Text(formatDayHeader(selectedDay), style = MaterialTheme.typography.bodySmall)
+                        Text("История", style = MaterialTheme.typography.headlineSmallEmphasized)
+                        val subtitle = when (section) {
+                            HistorySection.EVENTS -> selectedDay?.let { formatDayHeader(it) }
+                            HistorySection.ARCHIVE -> when {
+                                archiveState.isNodeArchive && archiveState.pinnedOnly ->
+                                    "Закреплённые · сервер"
+                                archiveState.isNodeArchive -> "Архив сервера"
+                                else -> "Архив SD-карты"
+                            }
+                        }
+                        if (subtitle != null) {
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 },
                 actions = {
                     Box {
-                        IconButton(shapes = IconButtonDefaults.shapes(), onClick = { chooseDate = true }, enabled = days.isNotEmpty()) {
+                        IconButton(
+                            shapes = IconButtonDefaults.shapes(),
+                            onClick = { chooseDate = true },
+                            enabled = hasDateChoices,
+                        ) {
                             Icon(Icons.Rounded.DateRange, "Выбрать дату")
                         }
                         DropdownMenu(expanded = chooseDate, onDismissRequest = { chooseDate = false }) {
-                            DropdownMenuItem(
-                                text = { Text("Все даты") },
-                                onClick = {
-                                    dayFilter = null
-                                    chooseDate = false
-                                },
-                            )
-                            days.forEach { day ->
+                            if (section == HistorySection.EVENTS) {
                                 DropdownMenuItem(
-                                    text = { Text(formatDayHeader(day)) },
+                                    text = { Text("Все даты") },
+                                    trailingIcon = {
+                                        if (selectedDay == null) {
+                                            Icon(Icons.Rounded.Check, "Выбрано", tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                    },
                                     onClick = {
-                                        dayFilter = day
+                                        dayFilter = null
                                         chooseDate = false
                                     },
                                 )
+                                days.forEach { day ->
+                                    DropdownMenuItem(
+                                        text = { Text(formatDayHeader(day)) },
+                                        trailingIcon = {
+                                            if (selectedDay == day) {
+                                                Icon(Icons.Rounded.Check, "Выбрано", tint = MaterialTheme.colorScheme.primary)
+                                            }
+                                        },
+                                        onClick = {
+                                            dayFilter = day
+                                            chooseDate = false
+                                        },
+                                    )
+                                }
+                            } else {
+                                archiveDays.forEach { day ->
+                                    val count = archiveState.availableDays[day]?.count ?: 0
+                                    val label = if (count > 0) {
+                                        "${formatDayHeader(day)} · $count"
+                                    } else {
+                                        formatDayHeader(day)
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text(label) },
+                                        trailingIcon = {
+                                            if (!archiveState.pinnedOnly && archiveState.day == day) {
+                                                Icon(Icons.Rounded.Check, "Выбрано", tint = MaterialTheme.colorScheme.primary)
+                                            }
+                                        },
+                                        onClick = {
+                                            onSelectArchiveDay(day)
+                                            chooseDate = false
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
-                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onRefresh, enabled = !state.refreshing) {
+                    IconButton(
+                        shapes = IconButtonDefaults.shapes(),
+                        onClick = {
+                            when (section) {
+                                HistorySection.EVENTS -> onRefresh()
+                                HistorySection.ARCHIVE -> onRefreshArchive()
+                            }
+                        },
+                        enabled = !isRefreshing,
+                    ) {
                         Icon(Icons.Rounded.Refresh, contentDescription = "Обновить")
                     }
                 },
@@ -197,128 +296,188 @@ fun EventsScreen(
         },
         containerColor = MaterialTheme.colorScheme.background,
     ) { innerPadding ->
-        PullToRefreshBox(
-            isRefreshing = state.refreshing,
-            onRefresh = onRefresh,
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(top = innerPadding.calculateTopPadding()),
         ) {
-            Column(Modifier.fillMaxSize()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    if (devices.size > 1) {
-                        EventFilterMenu(
-                            icon = Icons.Rounded.Videocam,
-                            selected = state.selectedSerial,
-                            options = listOf(null to "Все камеры") + devices.map { it.serial to it.name },
-                            onSelect = onSelectCamera,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    EventFilterMenu(
-                        icon = state.selectedFilter?.let { eventKindIcon(it) } ?: Icons.Rounded.Tune,
-                        selected = state.selectedFilter,
-                        options = filterOptions,
-                        onSelect = onSelectFilter,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
+            HistorySectionSwitcher(
+                selected = section,
+                onSelect = onSelectSection,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+            )
 
-                when {
-                    state.loading -> {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            ContainedLoadingIndicator()
-                        }
-                    }
-
-                    state.error != null && state.events.isEmpty() -> {
-                        ExpressiveStateView(
-                            icon = Icons.Rounded.CloudOff,
-                            title = state.error.title,
-                            detail = state.error.detail,
-                            isError = true,
-                            actionLabel = "Повторить",
-                            onAction = onRefresh,
-                        )
-                    }
-
-                    visible.isEmpty() -> {
-                        ExpressiveStateView(
-                            icon = Icons.Rounded.NotificationsNone,
-                            title = if (state.selectedFilter == null) "Пока тихо" else "Ничего не найдено",
-                            detail = if (state.selectedFilter == null) {
-                                "Нет недавних событий."
-                            } else {
-                                "Событий выбранного типа нет. Попробуйте сбросить фильтр."
-                            },
-                            actionLabel = if (state.selectedFilter != null) "Показать все" else null,
-                            onAction = if (state.selectedFilter != null) {
-                                { onSelectFilter(null) }
-                            } else {
-                                null
-                            },
-                        )
-                    }
-
-                    else -> {
-                        if (state.failedCameras > 0) {
-                            Text(
-                                "Не удалось обновить камеры · ${state.failedCameras}",
-                                color = MaterialTheme.colorScheme.error,
-                                modifier = Modifier.padding(horizontal = 16.dp),
-                            )
-                        }
-                        val grouped = remember(visible) {
-                            visible.groupBy { parseEventDay(it.timeText) }
-                        }
-                        LazyColumn(
+            val effectsSpec = MaterialTheme.motionScheme.defaultEffectsSpec<Float>()
+            AnimatedContent(
+                targetState = section,
+                transitionSpec = { fadeIn(effectsSpec) togetherWith fadeOut(effectsSpec) },
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+                label = "historySection",
+            ) { activeSection ->
+                when (activeSection) {
+                    HistorySection.EVENTS -> {
+                        PullToRefreshBox(
+                            isRefreshing = state.refreshing,
+                            onRefresh = onRefresh,
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(
-                                start = 16.dp,
-                                end = 16.dp,
-                                top = 4.dp,
-                                bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
-                            ),
                         ) {
-                            grouped.forEach { (day, dayEvents) ->
-                                item(key = "header_${day ?: "other"}") {
-                                    Text(
-                                        text = formatDayHeader(day),
-                                        style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp),
+                            Column(Modifier.fillMaxSize()) {
+                                Row(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    if (devices.size > 1) {
+                                        EventFilterMenu(
+                                            icon = Icons.Rounded.Videocam,
+                                            selected = state.selectedSerial,
+                                            options = listOf(null to "Все камеры") + devices.map { it.serial to it.name },
+                                            onSelect = onSelectCamera,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                    }
+                                    EventFilterMenu(
+                                        icon = state.selectedFilter?.let { eventKindIcon(it) } ?: Icons.Rounded.Tune,
+                                        selected = state.selectedFilter,
+                                        options = filterOptions,
+                                        onSelect = onSelectFilter,
+                                        modifier = Modifier.weight(1f),
                                     )
                                 }
-                                itemsIndexed(
-                                    items = dayEvents,
-                                    key = { index, event -> "${event.serial}_${event.id}_${event.timeText}_$index" },
-                                ) { idx, event ->
-                                    EventRow(
-                                        event = event,
-                                        subtitle = if (state.selectedSerial == null) {
-                                            devices.find { it.serial == event.serial }?.name
-                                        } else null,
-                                        timeline = true,
-                                        shape = MaterialTheme.shapes.large,
-                                        onClick = { openedEvent = event },
-                                        onOpenVideo = event.recordingId?.let { recId ->
-                                            val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
-                                            if (targetSerial.isNotBlank()) {
-                                                { onOpenEventVideo(targetSerial, recId, event.recordingOffsetSeconds * 1_000L) }
+
+                                when {
+                                    state.loading -> {
+                                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                            ContainedLoadingIndicator()
+                                        }
+                                    }
+
+                                    state.error != null && state.events.isEmpty() -> {
+                                        ExpressiveStateView(
+                                            icon = Icons.Rounded.CloudOff,
+                                            title = state.error.title,
+                                            detail = state.error.detail,
+                                            isError = true,
+                                            actionLabel = "Повторить",
+                                            onAction = onRefresh,
+                                        )
+                                    }
+
+                                    visible.isEmpty() -> {
+                                        ExpressiveStateView(
+                                            icon = Icons.Rounded.NotificationsNone,
+                                            title = if (state.selectedFilter == null) "Пока тихо" else "Ничего не найдено",
+                                            detail = if (state.selectedFilter == null) {
+                                                "Нет недавних событий."
+                                            } else {
+                                                "Событий выбранного типа нет. Попробуйте сбросить фильтр."
+                                            },
+                                            actionLabel = if (state.selectedFilter != null) "Показать все" else null,
+                                            onAction = if (state.selectedFilter != null) {
+                                                { onSelectFilter(null) }
                                             } else {
                                                 null
+                                            },
+                                        )
+                                    }
+
+                                    else -> {
+                                        if (state.failedCameras > 0) {
+                                            Text(
+                                                "Не удалось обновить камеры · ${state.failedCameras}",
+                                                color = MaterialTheme.colorScheme.error,
+                                                modifier = Modifier.padding(horizontal = 16.dp),
+                                            )
+                                        }
+                                        val grouped = remember(visible) {
+                                            visible.groupBy { parseEventDay(it.timeText) }
+                                        }
+                                        LazyColumn(
+                                            modifier = Modifier.fillMaxSize(),
+                                            contentPadding = PaddingValues(
+                                                start = 16.dp,
+                                                end = 16.dp,
+                                                top = 4.dp,
+                                                bottom = bottomBarPadding.calculateBottomPadding() + 24.dp,
+                                            ),
+                                        ) {
+                                            grouped.forEach { (day, dayEvents) ->
+                                                item(key = "header_${day ?: "other"}") {
+                                                    Text(
+                                                        text = formatDayHeader(day),
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.padding(start = 6.dp, top = 14.dp, bottom = 8.dp),
+                                                    )
+                                                }
+                                                itemsIndexed(
+                                                    items = dayEvents,
+                                                    key = { index, event -> "${event.serial}_${event.id}_${event.timeText}_$index" },
+                                                ) { idx, event ->
+                                                    EventRow(
+                                                        event = event,
+                                                        subtitle = if (state.selectedSerial == null) {
+                                                            devices.find { it.serial == event.serial }?.name
+                                                        } else null,
+                                                        timeline = true,
+                                                        shape = MaterialTheme.shapes.large,
+                                                        onClick = { openedEvent = event },
+                                                        onOpenVideo = event.recordingId?.let { recId ->
+                                                            val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
+                                                            if (targetSerial.isNotBlank()) {
+                                                                { onOpenEventVideo(targetSerial, recId, event.recordingOffsetSeconds * 1_000L) }
+                                                            } else {
+                                                                null
+                                                            }
+                                                        },
+                                                    )
+                                                    if (idx < dayEvents.lastIndex) {
+                                                        Spacer(Modifier.height(14.dp))
+                                                    }
+                                                }
                                             }
-                                        },
-                                    )
-                                    if (idx < dayEvents.lastIndex) {
-                                        Spacer(Modifier.height(14.dp))
+                                        }
                                     }
                                 }
                             }
                         }
+                    }
+
+                    HistorySection.ARCHIVE -> {
+                        ArchiveTabContent(
+                            devices = devices,
+                            state = archiveState,
+                            days = archiveDays,
+                            onSelectCamera = onSelectArchiveCamera,
+                            onSelectDay = onSelectArchiveDay,
+                            onSetPinnedOnly = onSetArchivePinnedOnly,
+                            onRefresh = onRefreshArchive,
+                            onPlay = onOpenArchiveRecording,
+                            onTogglePin = { item ->
+                                scope.launch {
+                                    val ok = onToggleArchivePin(item)
+                                    if (ok) {
+                                        snackbar.showSnackbar(
+                                            if (!item.pinned) "Запись закреплена" else "Запись откреплена",
+                                        )
+                                    }
+                                }
+                            },
+                            onDownload = { item ->
+                                scope.launch {
+                                    val ok = onSaveArchiveRecording(item)
+                                    snackbar.showSnackbar(
+                                        if (ok) "Видео сохранено в Movies/Iris" else "Не удалось сохранить видео",
+                                    )
+                                }
+                            },
+                            bottomBarPadding = bottomBarPadding,
+                        )
                     }
                 }
             }
@@ -354,15 +513,62 @@ fun EventsScreen(
 }
 
 @Composable
-private fun <T> EventFilterMenu(
+private fun HistorySectionSwitcher(
+    selected: HistorySection,
+    onSelect: (HistorySection) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val haptics = LocalHapticFeedback.current
+    Row(
+        modifier = modifier,
+        horizontalArrangement = Arrangement.spacedBy(ButtonGroupDefaults.ConnectedSpaceBetween),
+    ) {
+        FilledTonalToggleButton(
+            checked = selected == HistorySection.EVENTS,
+            onCheckedChange = { checked ->
+                if (checked && selected != HistorySection.EVENTS) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect(HistorySection.EVENTS)
+                }
+            },
+            shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(),
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Icon(Icons.Rounded.Notifications, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("События", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        }
+        FilledTonalToggleButton(
+            checked = selected == HistorySection.ARCHIVE,
+            onCheckedChange = { checked ->
+                if (checked && selected != HistorySection.ARCHIVE) {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSelect(HistorySection.ARCHIVE)
+                }
+            },
+            shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(),
+            modifier = Modifier.weight(1f),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+        ) {
+            Icon(Icons.Rounded.History, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text("Архив", style = MaterialTheme.typography.labelLarge, maxLines = 1)
+        }
+    }
+}
+
+@Composable
+internal fun <T> EventFilterMenu(
     icon: ImageVector,
     selected: T?,
     options: List<Pair<T?, String>>,
     onSelect: (T?) -> Unit,
     modifier: Modifier = Modifier,
+    highlighted: Boolean = selected != null,
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val label = options.firstOrNull { it.first == selected }?.second ?: options.first().second
+    val label = options.firstOrNull { it.first == selected }?.second ?: options.firstOrNull()?.second.orEmpty()
     val colors = MaterialTheme.colorScheme
     Box(modifier) {
         FilledTonalButton(
@@ -370,12 +576,12 @@ private fun <T> EventFilterMenu(
             modifier = Modifier.fillMaxWidth(),
             shapes = ButtonDefaults.shapes(),
             colors = ButtonDefaults.filledTonalButtonColors(
-                containerColor = if (selected == null) colors.surfaceContainerHigh else colors.primaryContainer,
-                contentColor = if (selected == null) colors.onSurface else colors.onPrimaryContainer,
+                containerColor = if (!highlighted) colors.surfaceContainerHigh else colors.primaryContainer,
+                contentColor = if (!highlighted) colors.onSurface else colors.onPrimaryContainer,
             ),
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
         ) {
-            Icon(icon, null, Modifier.size(20.dp), tint = if (selected == null) colors.primary else colors.onPrimaryContainer)
+            Icon(icon, null, Modifier.size(20.dp), tint = if (!highlighted) colors.primary else colors.onPrimaryContainer)
             Spacer(Modifier.width(8.dp))
             Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             Icon(Icons.Rounded.KeyboardArrowDown, null, Modifier.size(20.dp))
