@@ -54,7 +54,7 @@ import java.time.LocalDate
 import java.time.ZoneOffset
 import kotlin.time.Duration.Companion.seconds
 
-const val IRIS_NODE_VERSION = "1.4.0"
+const val IRIS_NODE_VERSION = "1.5.0"
 
 fun buildIrisNodeServer(
     config: NodeConfig,
