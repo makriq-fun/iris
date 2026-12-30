@@ -31,10 +31,10 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Videocam
-import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.AlertDialog
@@ -54,6 +54,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -83,6 +84,7 @@ import com.makriq.iris.data.AppContainer
 import com.makriq.iris.data.CameraOrder
 import com.makriq.iris.data.UpdateState
 import com.makriq.iris.ui.screens.EventsScreen
+import com.makriq.iris.ui.screens.HistorySection
 import com.makriq.iris.ui.screens.HomeScreen
 import com.makriq.iris.ui.screens.LiveScreen
 import com.makriq.iris.ui.screens.LoginScreen
@@ -101,7 +103,7 @@ private data class LiveDest(
     val serial: String,
     val recordingId: String? = null,
     val seekMs: Long = 0L,
-    val openArchive: Boolean = false,
+    val archiveToken: Long = 0L,
 )
 
 private data class TopTab(
@@ -220,6 +222,8 @@ private fun SignedInShell(
     val backStack by navController.currentBackStackEntryAsState()
     val currentDest = backStack?.destination
     val eventsVm: EventsViewModel = viewModel(factory = EventsViewModel.factory(container))
+    val archiveVm: ArchiveViewModel = viewModel(factory = ArchiveViewModel.factory(container))
+    var historySection by rememberSaveable { mutableStateOf(HistorySection.EVENTS) }
     val scope = rememberCoroutineScope()
     val pendingCameraLaunch by appVm.pendingCameraLaunch.collectAsStateWithLifecycle()
 
@@ -251,7 +255,7 @@ private fun SignedInShell(
     val tabs = remember {
         listOf(
             TopTab("Камеры", Icons.Rounded.Videocam, Icons.Outlined.Videocam),
-            TopTab("События", Icons.Rounded.Notifications, Icons.Outlined.Notifications),
+            TopTab("История", Icons.Rounded.History, Icons.Outlined.History),
             TopTab("Настройки", Icons.Rounded.Settings, Icons.Outlined.Settings),
         )
     }
@@ -297,6 +301,7 @@ private fun SignedInShell(
                 val statuses by appVm.cameraStatuses.collectAsStateWithLifecycle()
                 val thumbVersions by appVm.thumbVersions.collectAsStateWithLifecycle()
                 val eventsState by eventsVm.uiState.collectAsStateWithLifecycle()
+                val archiveState by archiveVm.uiState.collectAsStateWithLifecycle()
                 val hasStoredPassword by appVm.hasStoredPassword.collectAsStateWithLifecycle()
                 val theme by appVm.theme.collectAsStateWithLifecycle()
                 val dynamicColor by appVm.dynamicColor.collectAsStateWithLifecycle()
@@ -318,10 +323,15 @@ private fun SignedInShell(
                     }
                 }
 
-                // Lazily fetch events the first time the user visits or swipes into Events.
-                LaunchedEffect(pagerState.settledPage, orderedDevices) {
+                // Lazily fetch events or archive the first time the user visits or swipes into History.
+                LaunchedEffect(pagerState.settledPage, historySection, orderedDevices) {
                     if (pagerState.settledPage == 1) {
-                        eventsVm.ensureInitialized(orderedDevices.firstOrNull()?.serial)
+                        when (historySection) {
+                            HistorySection.EVENTS -> eventsVm.ensureInitialized(orderedDevices.firstOrNull()?.serial)
+                            HistorySection.ARCHIVE -> archiveVm.ensureInitialized(
+                                eventsState.selectedSerial ?: orderedDevices.firstOrNull()?.serial,
+                            )
+                        }
                     }
                 }
 
@@ -346,12 +356,15 @@ private fun SignedInShell(
                                 navController.navigate(LiveDest(serial = device.serial))
                             },
                             onEvents = { device ->
+                                historySection = HistorySection.EVENTS
                                 eventsVm.selectFilter(null)
                                 eventsVm.selectCamera(device.serial)
                                 scrollToTab(1)
                             },
                             onArchive = { device ->
-                                navController.navigate(LiveDest(serial = device.serial, openArchive = true))
+                                historySection = HistorySection.ARCHIVE
+                                archiveVm.selectCamera(device.serial)
+                                scrollToTab(1)
                             },
                             onRefresh = appVm::refreshDevicesAndStatuses,
                             onOpenSettings = { scrollToTab(2) },
@@ -361,6 +374,23 @@ private fun SignedInShell(
                         1 -> EventsScreen(
                             devices = orderedDevices,
                             state = eventsState,
+                            section = historySection,
+                            onSelectSection = { next ->
+                                historySection = next
+                                when (next) {
+                                    HistorySection.EVENTS ->
+                                        eventsVm.ensureInitialized(orderedDevices.firstOrNull()?.serial)
+                                    HistorySection.ARCHIVE -> {
+                                        val preferred = eventsState.selectedSerial
+                                        if (preferred != null) {
+                                            archiveVm.selectCamera(preferred)
+                                        } else {
+                                            archiveVm.ensureInitialized(orderedDevices.firstOrNull()?.serial)
+                                        }
+                                    }
+                                }
+                            },
+                            archiveState = archiveState,
                             onSelectCamera = eventsVm::selectCamera,
                             onSelectFilter = eventsVm::selectFilter,
                             onRefresh = eventsVm::refresh,
@@ -371,6 +401,28 @@ private fun SignedInShell(
                                         serial = serial,
                                         recordingId = recordingId,
                                         seekMs = seekMs,
+                                    ),
+                                )
+                            },
+                            onSelectArchiveCamera = archiveVm::selectCamera,
+                            onSelectArchiveDay = archiveVm::selectDay,
+                            onSetArchivePinnedOnly = archiveVm::setPinnedOnly,
+                            onRefreshArchive = archiveVm::refresh,
+                            onToggleArchivePin = archiveVm::togglePinRecording,
+                            onSaveArchiveRecording = archiveVm::saveNodeRecording,
+                            onOpenArchiveRecording = { serial, item, playlist ->
+                                val token = container.stageArchivePlayback(
+                                    serial = serial,
+                                    item = item,
+                                    playlist = playlist,
+                                    seekMs = 0L,
+                                )
+                                navController.navigate(
+                                    LiveDest(
+                                        serial = serial,
+                                        recordingId = item.nodeRecordingId,
+                                        seekMs = 0L,
+                                        archiveToken = token,
                                     ),
                                 )
                             },
@@ -420,6 +472,7 @@ private fun SignedInShell(
                         serial = dest.serial,
                         initialRecordingId = dest.recordingId,
                         initialSeekMs = dest.seekMs,
+                        archiveToken = dest.archiveToken,
                     ),
                 )
                 val device = liveVm.device
@@ -428,9 +481,6 @@ private fun SignedInShell(
                     return@composable
                 }
 
-                LaunchedEffect(liveVm) {
-                    if (dest.openArchive) liveVm.openArchive()
-                }
                 val liveLifecycle = LocalLifecycleOwner.current
                 DisposableEffect(liveLifecycle, liveVm) {
                     val observer = LifecycleEventObserver { _, event ->
@@ -444,24 +494,12 @@ private fun SignedInShell(
                     onDispose { liveLifecycle.lifecycle.removeObserver(observer) }
                 }
 
-                val recentVm: EventsViewModel = viewModel(
-                    viewModelStoreOwner = entry,
-                    factory = EventsViewModel.factory(container),
-                )
-                val recent by recentVm.uiState.collectAsStateWithLifecycle()
                 val playback by liveVm.playbackState.collectAsStateWithLifecycle()
-                val archive by liveVm.archiveState.collectAsStateWithLifecycle()
 
                 LiveScreen(
                     device = device,
                     isNodeMode = liveVm.isNodeMode,
                     state = playback,
-                    archiveState = archive,
-                    recent = recent,
-                    onEnsureEvents = { recentVm.ensureCameraLoaded(device.serial) },
-                    onRefreshEvents = recentVm::refresh,
-                    onPlayEvent = liveVm::playEvent,
-                    onSaveEvent = recentVm::saveEventBitmap,
                     onBack = { navController.popBackStack() },
                     onAttachSurface = liveVm::attachSurface,
                     onQuality = liveVm::setQuality,
@@ -472,19 +510,17 @@ private fun SignedInShell(
                     onPlayNextArchive = { liveVm.playNextArchive() },
                     onClearInfoMessage = liveVm::clearInfoMessage,
                     onSaveSnapshot = liveVm::saveSnapshot,
-                    onSaveNodeRecording = liveVm::saveNodeRecording,
                     onSaveCurrentNodeRecording = liveVm::saveCurrentNodeRecording,
-                    onToggleArchivePin = liveVm::togglePinRecording,
-                    onToggleCurrentPin = liveVm::toggleCurrentRecordingPinned,
+                    onToggleCurrentPin = {
+                        liveVm.toggleCurrentRecordingPinned()?.let { (id, confirmed) ->
+                            archiveVm.syncPinnedState(id, confirmed)
+                            confirmed
+                        }
+                    },
                     onUpdateThumbnail = liveVm::updatePreviewThumbnail,
                     onPtz = liveVm::ptz,
                     onRetry = liveVm::retry,
                     onReturnToLive = liveVm::returnToLive,
-                    onOpenArchive = liveVm::openArchive,
-                    onCloseArchive = liveVm::closeArchive,
-                    onSelectArchiveDay = liveVm::selectArchiveDay,
-                    onSetArchivePinnedOnly = liveVm::setPinnedOnly,
-                    onPlayArchive = liveVm::playArchive,
                 )
             }
         }

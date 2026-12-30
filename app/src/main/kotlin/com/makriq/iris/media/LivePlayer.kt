@@ -21,7 +21,6 @@ import com.makriq.iris.data.NodeClient
 import com.makriq.iris.protocol.CameraConnection
 import com.makriq.iris.protocol.StreamEndReason
 import com.makriq.iris.protocol.ams.CameraDevice
-import com.makriq.iris.protocol.node.NodeRecordingDayDto
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.rps.RecordingEntry
 import com.makriq.iris.protocol.rps.StreamQuality
@@ -43,7 +42,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.WebSocket
-import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicLong
 
 sealed interface PlayPhase {
@@ -80,6 +78,10 @@ data class PlaybackState(
     val isLive: Boolean get() = recording == null && nodeRecordingId == null
 }
 
+/** Stacked vertical dual-lens frames have height > width (e.g. 2304×2592 → aspect ≈ 0.89). */
+internal fun isDualLensVerticalAspect(aspect: Float?): Boolean =
+    aspect != null && aspect.isFinite() && aspect > 0f && aspect < 1f
+
 data class ArchiveItem(
     val entry: RecordingEntry,
     val nodeRecordingId: String? = null,
@@ -112,12 +114,16 @@ class LivePlayer(
 
     private val decoder = HevcDecoder(
         onSizeChanged = { size ->
-            _state.update {
-                it.copy(
-                    resolution = "${size.width}×${size.height}",
-                    videoAspect = size.aspectRatio,
-                    isDualLensVertical = size.height > size.width && size.width > 0,
-                )
+            if (size.width > 0 && size.height > 0) {
+                val aspect = size.aspectRatio
+                serial?.let { container.settings.setCameraVideoAspect(it, aspect) }
+                _state.update {
+                    it.copy(
+                        resolution = "${size.width}×${size.height}",
+                        videoAspect = aspect,
+                        isDualLensVertical = isDualLensVerticalAspect(aspect),
+                    )
+                }
             }
         },
         onFirstFrameRendered = {
@@ -189,29 +195,59 @@ class LivePlayer(
         quality: StreamQuality,
         initialRecordingId: String? = null,
         initialSeekMs: Long = 0L,
+        initialArchive: ArchiveItem? = null,
+        initialPlaylist: List<ArchiveItem> = emptyList(),
     ) {
+        val previousSerial = this.serial
         this.serial = serial
         this.desiredQuality = quality
         this.isForegroundPaused = false
-        if (!initialRecordingId.isNullOrBlank() && container.account.currentNodeClient != null) {
-            this.desiredArchive = ArchiveItem(
-                entry = RecordingEntry(
-                    fileName = "$initialRecordingId.mp4",
-                    startTime = "",
-                    endTime = "",
-                    durationSeconds = 0,
-                    channel = 0,
-                    fileLength = 0L,
-                ),
-                nodeRecordingId = initialRecordingId,
-            )
-            this.desiredInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
-            this.archivePlaylist = emptyList()
-        } else {
-            this.desiredArchive = null
-            this.desiredInitialSeekMs = 0L
-            this.archivePlaylist = emptyList()
+        when {
+            initialArchive != null -> {
+                this.desiredArchive = initialArchive
+                this.desiredInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
+                this.archivePlaylist = initialPlaylist
+                    .sortedBy { it.startEpochMs.takeIf { ts -> ts > 0L } ?: Long.MAX_VALUE }
+            }
+            !initialRecordingId.isNullOrBlank() && container.account.currentNodeClient != null -> {
+                this.desiredArchive = ArchiveItem(
+                    entry = RecordingEntry(
+                        fileName = "$initialRecordingId.mp4",
+                        startTime = "",
+                        endTime = "",
+                        durationSeconds = 0,
+                        channel = 0,
+                        fileLength = 0L,
+                    ),
+                    nodeRecordingId = initialRecordingId,
+                )
+                this.desiredInitialSeekMs = initialSeekMs.coerceAtLeast(0L)
+                this.archivePlaylist = emptyList()
+            }
+            else -> {
+                this.desiredArchive = null
+                this.desiredInitialSeekMs = 0L
+                this.archivePlaylist = emptyList()
+            }
         }
+        val cachedAspect = container.settings.cameraVideoAspect(serial)
+            ?: if (previousSerial == serial) _state.value.videoAspect else null
+        val archive = this.desiredArchive
+        val isNodeMp4 = container.account.currentNodeClient != null && archive?.nodeRecordingId != null
+        _state.value = PlaybackState(
+            phase = PlayPhase.Connecting(if (archive != null) "Загрузка записи" else "Подключение"),
+            quality = quality,
+            videoAspect = cachedAspect,
+            isDualLensVertical = isDualLensVerticalAspect(cachedAspect),
+            audioOn = !audio.isMuted,
+            recording = archive?.entry,
+            nodeRecordingId = archive?.nodeRecordingId,
+            isCurrentPinned = archive?.pinned ?: false,
+            isSeekable = isNodeMp4,
+            durationMs = (archive?.entry?.durationSeconds ?: 0) * 1000L,
+            playbackSpeed = currentSpeed,
+            hasNextArchive = isNodeMp4 && findNextArchiveItem() != null,
+        )
         restartStream()
     }
 
@@ -359,57 +395,6 @@ class LivePlayer(
         restartStream()
     }
 
-    suspend fun loadRecordings(day: LocalDate, pinnedOnly: Boolean = false): Result<List<ArchiveItem>> {
-        val targetSerial = serial ?: return Result.failure(IllegalStateException("Камера не выбрана"))
-        val node = container.account.currentNodeClient
-        if (node != null) {
-            return runCatching {
-                node.fetchRecordings(targetSerial, day, pinnedOnly = pinnedOnly).map { dto ->
-                    ArchiveItem(
-                        entry = RecordingEntry(
-                            fileName = dto.fileName.ifBlank { "${dto.id}.mp4" },
-                            startTime = dto.startTime,
-                            endTime = dto.endTime,
-                            durationSeconds = dto.durationSeconds,
-                            channel = 0,
-                            fileLength = dto.sizeBytes,
-                        ),
-                        nodeRecordingId = dto.id,
-                        triggerKind = dto.triggerKind,
-                        sizeBytes = dto.sizeBytes,
-                        startEpochMs = dto.startEpochMs,
-                        pinned = dto.pinned,
-                    )
-                }
-            }
-        }
-
-        val from = day.atStartOfDay()
-        val to = day.atTime(23, 59, 59)
-        return runCatching {
-            val active = activeConnection
-            val entries = if (active != null) {
-                active.queryRecordings(from, to)
-            } else {
-                val fresh = container.account.ensureFreshDevice(targetSerial)
-                    ?: error("Камера не найдена в аккаунте")
-                CameraConnection(
-                    device = fresh,
-                    status = container.status,
-                    agent = container.agent,
-                    clientToken = container.clientToken,
-                ).queryRecordings(from, to)
-            }
-            entries.map { ArchiveItem(entry = it) }
-        }
-    }
-
-    suspend fun loadRecordingDays(): List<NodeRecordingDayDto> {
-        val targetSerial = serial ?: return emptyList()
-        val node = container.account.currentNodeClient ?: return emptyList()
-        return runCatching { node.fetchRecordingDays(targetSerial) }.getOrDefault(emptyList())
-    }
-
     fun release() {
         ptzChannel.close()
         scope.launch {
@@ -444,9 +429,13 @@ class LivePlayer(
                 } else {
                     decoder.detach()
                 }
+                val cachedAspect = _state.value.videoAspect
+                    ?: container.settings.cameraVideoAspect(targetSerial)
                 _state.value = PlaybackState(
                     phase = PlayPhase.Connecting(if (archive != null) "Загрузка записи" else "Подключение"),
                     quality = quality,
+                    videoAspect = cachedAspect,
+                    isDualLensVertical = isDualLensVerticalAspect(cachedAspect),
                     audioOn = !audio.isMuted,
                     recording = archive?.entry,
                     nodeRecordingId = archive?.nodeRecordingId,
@@ -507,11 +496,12 @@ class LivePlayer(
                     override fun onVideoSizeChanged(videoSize: VideoSize) {
                         if (videoSize.width > 0 && videoSize.height > 0) {
                             val aspect = videoSize.width.toFloat() / videoSize.height.toFloat()
+                            serial?.let { container.settings.setCameraVideoAspect(it, aspect) }
                             _state.update {
                                 it.copy(
                                     resolution = "${videoSize.width}×${videoSize.height}",
                                     videoAspect = aspect,
-                                    isDualLensVertical = videoSize.height > videoSize.width,
+                                    isDualLensVertical = isDualLensVerticalAspect(aspect),
                                 )
                             }
                         }
