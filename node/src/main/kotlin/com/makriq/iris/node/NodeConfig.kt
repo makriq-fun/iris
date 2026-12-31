@@ -104,10 +104,185 @@ data class EventsSyncConfig(
 )
 
 @Serializable
+enum class DetectionMode {
+    @SerialName("icsee")
+    ICSEE,
+
+    @SerialName("compare")
+    COMPARE,
+
+    @SerialName("local")
+    LOCAL,
+}
+
+@Serializable
+enum class DetectionLens {
+    @SerialName("bottom")
+    BOTTOM,
+
+    @SerialName("top")
+    TOP,
+
+    @SerialName("full")
+    FULL,
+}
+
+@Serializable
+data class NormalizedRect(
+    val x0: Double = 0.0,
+    val y0: Double = 0.0,
+    val x1: Double = 1.0,
+    val y1: Double = 1.0,
+) {
+    fun isValid(): Boolean =
+        x0.isFinite() && y0.isFinite() && x1.isFinite() && y1.isFinite() && x1 > x0 && y1 > y0
+
+    fun centerX(): Double = (x0 + x1) * 0.5
+    fun centerY(): Double = (y0 + y1) * 0.5
+
+    fun containsCenter(other: NormalizedRect): Boolean =
+        other.centerX() in x0..x1 && other.centerY() in y0..y1
+
+    fun overlapRatioOf(other: NormalizedRect): Double {
+        val otherArea = ((other.x1 - other.x0).coerceAtLeast(0.0)) * ((other.y1 - other.y0).coerceAtLeast(0.0))
+        if (otherArea <= 0.0) return 0.0
+        val ix0 = maxOf(x0, other.x0)
+        val iy0 = maxOf(y0, other.y0)
+        val ix1 = minOf(x1, other.x1)
+        val iy1 = minOf(y1, other.y1)
+        val inter = (ix1 - ix0).coerceAtLeast(0.0) * (iy1 - iy0).coerceAtLeast(0.0)
+        return inter / otherArea
+    }
+}
+
+@Serializable
+data class DetectionConfirmConfig(
+    val hits: Int = 2,
+    val window: Int = 3,
+    val maxWindowSeconds: Double = 4.0,
+)
+
+@Serializable
+data class CameraDetectionOverride(
+    val mode: DetectionMode? = null,
+    val lens: DetectionLens? = null,
+    val fps: Double? = null,
+    val inputWidth: Int? = null,
+    val inputHeight: Int? = null,
+    val confidence: Double? = null,
+    val nmsIou: Double? = null,
+    val confirm: DetectionConfirmConfig? = null,
+    val cooldownSeconds: Int? = null,
+    val minBoxHeight: Double? = null,
+    val maxBoxHeight: Double? = null,
+    val minBoxArea: Double? = null,
+    val excludeZones: List<NormalizedRect>? = null,
+    val threads: Int? = null,
+    val cpuCores: String? = null,
+    val fp16: Boolean? = null,
+    val modelParam: String? = null,
+    val modelBin: String? = null,
+    val saveSnapshots: Boolean? = null,
+    val annotateSnapshots: Boolean? = null,
+    val requirePersonTopClass: Boolean? = null,
+    val matchWindowSeconds: Int? = null,
+)
+
+@Serializable
+data class DetectionConfig(
+    val mode: DetectionMode = DetectionMode.ICSEE,
+    val detectorBin: String = "/opt/iris-node/bin/iris-detector",
+    val modelParam: String = "/opt/iris-node/models/yolov8n.ncnn.param",
+    val modelBin: String = "/opt/iris-node/models/yolov8n.ncnn.bin",
+    val lens: DetectionLens = DetectionLens.BOTTOM,
+    val fps: Double = 2.0,
+    val inputWidth: Int = 640,
+    val inputHeight: Int = 384,
+    val confidence: Double = 0.40,
+    val nmsIou: Double = 0.45,
+    val confirm: DetectionConfirmConfig = DetectionConfirmConfig(),
+    val cooldownSeconds: Int = 30,
+    val minBoxHeight: Double = 0.04,
+    val maxBoxHeight: Double = 0.98,
+    val minBoxArea: Double = 0.0008,
+    val excludeZones: List<NormalizedRect> = emptyList(),
+    val threads: Int = 2,
+    val cpuCores: String = "",
+    val fp16: Boolean = true,
+    val saveSnapshots: Boolean = true,
+    val annotateSnapshots: Boolean = true,
+    val requirePersonTopClass: Boolean = false,
+    val matchWindowSeconds: Int = 30,
+) {
+    fun withOverride(ov: CameraDetectionOverride?): DetectionConfig {
+        if (ov == null) return normalized()
+        return copy(
+            mode = ov.mode ?: mode,
+            modelParam = ov.modelParam ?: modelParam,
+            modelBin = ov.modelBin ?: modelBin,
+            lens = ov.lens ?: lens,
+            fps = ov.fps ?: fps,
+            inputWidth = ov.inputWidth ?: inputWidth,
+            inputHeight = ov.inputHeight ?: inputHeight,
+            confidence = ov.confidence ?: confidence,
+            nmsIou = ov.nmsIou ?: nmsIou,
+            confirm = ov.confirm ?: confirm,
+            cooldownSeconds = ov.cooldownSeconds ?: cooldownSeconds,
+            minBoxHeight = ov.minBoxHeight ?: minBoxHeight,
+            maxBoxHeight = ov.maxBoxHeight ?: maxBoxHeight,
+            minBoxArea = ov.minBoxArea ?: minBoxArea,
+            excludeZones = ov.excludeZones ?: excludeZones,
+            threads = ov.threads ?: threads,
+            cpuCores = ov.cpuCores ?: cpuCores,
+            fp16 = ov.fp16 ?: fp16,
+            saveSnapshots = ov.saveSnapshots ?: saveSnapshots,
+            annotateSnapshots = ov.annotateSnapshots ?: annotateSnapshots,
+            requirePersonTopClass = ov.requirePersonTopClass ?: requirePersonTopClass,
+            matchWindowSeconds = ov.matchWindowSeconds ?: matchWindowSeconds,
+        ).normalized()
+    }
+
+    fun normalized(): DetectionConfig {
+        val safeW = roundToMultipleOf32(inputWidth.coerceIn(160, 1280))
+        val safeH = roundToMultipleOf32(inputHeight.coerceIn(160, 1280))
+        val safeWindow = confirm.window.coerceIn(1, 20)
+        val safeHits = confirm.hits.coerceIn(1, safeWindow)
+        val safeCores = cpuCores.trim().takeIf { CPUSET_REGEX.matches(it) }.orEmpty()
+        return copy(
+            fps = fps.coerceIn(0.2, 10.0),
+            inputWidth = safeW,
+            inputHeight = safeH,
+            confidence = confidence.coerceIn(0.05, 0.99),
+            nmsIou = nmsIou.coerceIn(0.1, 0.95),
+            confirm = DetectionConfirmConfig(
+                hits = safeHits,
+                window = safeWindow,
+                maxWindowSeconds = confirm.maxWindowSeconds.coerceIn(0.5, 60.0),
+            ),
+            cooldownSeconds = cooldownSeconds.coerceIn(5, 600),
+            minBoxHeight = minBoxHeight.coerceIn(0.0, 0.9),
+            maxBoxHeight = maxBoxHeight.coerceIn(0.1, 1.0),
+            minBoxArea = minBoxArea.coerceIn(0.0, 0.5),
+            excludeZones = excludeZones.filter { it.isValid() },
+            threads = threads.coerceIn(1, 16),
+            cpuCores = safeCores,
+            matchWindowSeconds = matchWindowSeconds.coerceIn(5, 300),
+        )
+    }
+
+    companion object {
+        private val CPUSET_REGEX = Regex("^[0-9]+([,-][0-9]+)*$")
+
+        private fun roundToMultipleOf32(v: Int): Int = ((v + 16) / 32) * 32
+    }
+}
+
+@Serializable
 data class CameraOverride(
     val mode: RecordingMode? = null,
     val quality: String? = null,
     val keepStreamAlive: Boolean? = null,
+    val detection: CameraDetectionOverride? = null,
 )
 
 @Serializable
@@ -162,6 +337,7 @@ data class NodeConfig(
     val icsee: IcseeConfig = IcseeConfig(),
     val storage: StorageConfig = StorageConfig(),
     val recording: RecordingConfig = RecordingConfig(),
+    val detection: DetectionConfig = DetectionConfig(),
     val cameras: CamerasConfig = CamerasConfig(),
 ) {
     val listenHost: String get() = server.host
@@ -173,6 +349,10 @@ data class NodeConfig(
     fun effectiveQuality(serial: String): StreamQuality = recording.effectiveQuality(serial, cameras)
     fun effectiveKeepStreamAlive(serial: String): Boolean = recording.effectiveKeepStreamAlive(serial, cameras)
     fun includesCamera(serial: String): Boolean = recording.includesCamera(serial, cameras)
+    fun effectiveDetection(serial: String): DetectionConfig {
+        val ov = cameras.overrides[serial]?.detection ?: recording.overrides[serial]?.detection
+        return detection.withOverride(ov)
+    }
 
     fun resolvedZoneId(): ZoneId {
         val raw = server.timezone.trim()

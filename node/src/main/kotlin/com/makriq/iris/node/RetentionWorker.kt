@@ -60,8 +60,9 @@ class RetentionWorker(
             if (!anyRemovedInBatch) break
         }
 
-        // 2. Delete expired events & their locally archived JPEG snapshots.
+        // 2. Delete expired events & local detections along with their JPEG snapshots.
         var deletedEvents = 0
+        var deletedDetections = 0
         if (retentionCutoffMs > 0L) {
             while (true) {
                 val oldEvents = db.listEventsOlderThan(retentionCutoffMs, limit = 200)
@@ -73,6 +74,18 @@ class RetentionWorker(
                     }
                     db.deleteEvent(ev.id)
                     deletedEvents++
+                }
+            }
+            while (true) {
+                val oldDetections = db.listLocalDetectionsOlderThan(retentionCutoffMs, limit = 200)
+                if (oldDetections.isEmpty()) break
+                for (det in oldDetections) {
+                    if (det.imagePath.isNotBlank()) {
+                        val imgFile = File(dataDir, det.imagePath)
+                        runCatching { if (imgFile.exists()) imgFile.delete() }
+                    }
+                    db.deleteLocalDetection(det.id)
+                    deletedDetections++
                 }
             }
         }
@@ -88,11 +101,12 @@ class RetentionWorker(
             }
         }
 
-        if (deletedRecordings > 0 || deletedEvents > 0 || deletedTmp > 0) {
+        if (deletedRecordings > 0 || deletedEvents > 0 || deletedDetections > 0 || deletedTmp > 0) {
             log.info(
-                "Retention pruned {} recordings, {} events, {} stale temp files (used={} MB / {} MB)",
+                "Retention pruned {} recordings, {} events, {} local detections, {} stale temp files (used={} MB / {} MB)",
                 deletedRecordings,
                 deletedEvents,
+                deletedDetections,
                 deletedTmp,
                 stats.totalRecordingBytes / (1024 * 1024),
                 maxBytes / (1024 * 1024),

@@ -9,6 +9,9 @@ import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.ams.LoginOutcome
 import com.makriq.iris.protocol.buildClientToken
 import com.makriq.iris.protocol.node.NodeCameraDto
+import com.makriq.iris.protocol.node.NodeDetectionBoxDto
+import com.makriq.iris.protocol.node.NodeDetectionDto
+import com.makriq.iris.protocol.node.NodeDetectionStatsDto
 import com.makriq.iris.protocol.node.NodeEventDto
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.status.AgentClient
@@ -25,6 +28,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -132,6 +137,69 @@ class CameraHub(
             cameraName = cameraName(row.serial),
             recordingId = matchingRec?.id,
             recordingOffsetSeconds = offsetSec,
+            source = row.source,
+            confidence = if (row.confidence > 0.0) row.confidence else null,
+        )
+    }
+
+    fun toDetectionDto(row: LocalDetectionRow): NodeDetectionDto {
+        val dataDir = File(config.storage.dir)
+        val hasImg = row.imagePath.isNotBlank() && File(dataDir, row.imagePath).exists()
+        val matchingRec = db.findRecordingCovering(row.serial, row.epochMs)
+        val offsetSec = if (matchingRec != null) {
+            val rawSec = ((row.epochMs - matchingRec.startEpochMs) / 1_000L) - 5L
+            val maxSec = (matchingRec.durationSeconds - 2).coerceAtLeast(0).toLong()
+            rawSec.coerceIn(0L, maxSec).toInt()
+        } else {
+            0
+        }
+        val boxes = runCatching {
+            DET_JSON.decodeFromString(ListSerializer(NodeDetectionBoxDto.serializer()), row.boxesJson)
+        }.getOrDefault(emptyList())
+        return NodeDetectionDto(
+            id = row.id,
+            serial = row.serial,
+            timeText = row.timeText,
+            epochMs = row.epochMs,
+            mode = row.mode,
+            lens = row.lens,
+            confidence = row.confidence,
+            boxCount = row.boxCount,
+            boxes = boxes,
+            hasImage = hasImg,
+            imagePath = if (hasImg) "/api/v1/detections/${row.id}/image" else "",
+            matchedIcseeEventId = row.matchedIcseeEventId,
+            eventId = row.eventId,
+            recordingId = matchingRec?.id,
+            recordingOffsetSeconds = offsetSec,
+            cameraName = cameraName(row.serial),
+        )
+    }
+
+    fun detectionStats(serial: String): NodeDetectionStatsDto? {
+        val worker = workers[serial]
+        if (worker != null) return worker.detectionStatsDto()
+        val detCfg = config.effectiveDetection(serial)
+        val comparison = db.detectionComparisonCounts(
+            serial = serial,
+            sinceEpochMs = System.currentTimeMillis() - 86_400_000L,
+            matchWindowMs = detCfg.matchWindowSeconds * 1_000L,
+        )
+        return NodeDetectionStatsDto(
+            serial = serial,
+            mode = detCfg.mode.name.lowercase(),
+            lens = detCfg.lens.name.lowercase(),
+            running = false,
+            model = File(detCfg.modelParam).name.removeSuffix(".ncnn.param").removeSuffix(".param"),
+            inputWidth = detCfg.inputWidth,
+            inputHeight = detCfg.inputHeight,
+            targetFps = detCfg.fps,
+            confidenceThreshold = detCfg.confidence,
+            icseeEvents24h = comparison.icseeEvents,
+            localDetections24h = comparison.localDetections,
+            matchedIcsee24h = comparison.matchedIcsee,
+            localOnly24h = comparison.localOnly,
+            icseeOnly24h = comparison.icseeOnly,
         )
     }
 
@@ -224,6 +292,7 @@ class CameraHub(
     }
 
     private companion object {
+        val DET_JSON = Json { ignoreUnknownKeys = true }
         const val CODES_TTL_MS = 4L * 60 * 60 * 1_000
         const val REFRESH_INTERVAL_MS = 3L * 60 * 60 * 1_000
         const val SESSION_RENEW_WINDOW_SEC = 24L * 60 * 60

@@ -10,6 +10,8 @@ import com.makriq.iris.protocol.ams.ServiceCode
 import com.makriq.iris.protocol.buildClientToken
 import com.makriq.iris.protocol.media.HevcNal
 import com.makriq.iris.protocol.node.NodeCameraDto
+import com.makriq.iris.protocol.node.NodeDetectionBoxDto
+import com.makriq.iris.protocol.node.NodeDetectionStatsDto
 import com.makriq.iris.protocol.node.NodeLiveFrame
 import com.makriq.iris.protocol.node.NodeLiveMeta
 import com.makriq.iris.protocol.rps.PtzDirection
@@ -25,6 +27,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -34,6 +37,7 @@ import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -78,6 +82,17 @@ class CameraWorker(
     private val mode: RecordingMode = config.effectiveMode(device.serial)
     private val quality: StreamQuality = config.effectiveQuality(device.serial)
     private val keepStreamAlive: Boolean = config.effectiveKeepStreamAlive(device.serial)
+    private val detectionConfig: DetectionConfig = config.effectiveDetection(device.serial)
+    private val localDetector: LocalDetector? = if (detectionConfig.mode != DetectionMode.ICSEE) {
+        LocalDetector(
+            serial = device.serial,
+            config = detectionConfig,
+            ffmpegBin = config.storage.ffmpegBin,
+            onDetection = { event -> handleLocalDetection(event) },
+        )
+    } else {
+        null
+    }
 
     private val ringBuffer = GopRingBuffer(
         maxDurationMs = (config.recording.motion.preBufferSeconds.coerceIn(3, 60) * 1000L),
@@ -138,13 +153,15 @@ class CameraWorker(
     fun start(scope: CoroutineScope) {
         parentScope = scope
         log.info(
-            "Starting worker for '{}' ({}) mode={} quality={} keepStreamAlive={}",
+            "Starting worker for '{}' ({}) mode={} quality={} keepStreamAlive={} detection={}",
             device.name,
             device.serial,
             mode,
             quality,
             keepStreamAlive,
+            detectionConfig.mode.name.lowercase(),
         )
+        localDetector?.start()
         streamJob = scope.launch(Dispatchers.IO) { runStreamSupervisor() }
         if (config.recording.effectiveSyncEvents ||
             mode == RecordingMode.MOTION ||
@@ -158,6 +175,7 @@ class CameraWorker(
     }
 
     fun stop() {
+        localDetector?.stop()
         streamJob?.cancel()
         alarmJob?.cancel()
         sdSyncJob?.cancel()
@@ -167,6 +185,35 @@ class CameraWorker(
         subscribers.clear()
         synchronized(clipLock) {
             finalizeActiveClipLocked()
+        }
+    }
+
+    fun detectionStatsDto(nowMs: Long = System.currentTimeMillis()): NodeDetectionStatsDto {
+        val comparison = db.detectionComparisonCounts(
+            serial = device.serial,
+            sinceEpochMs = nowMs - 86_400_000L,
+            matchWindowMs = detectionConfig.matchWindowSeconds * 1_000L,
+        )
+        val detector = localDetector
+        return if (detector != null) {
+            detector.snapshotStats(comparison)
+        } else {
+            NodeDetectionStatsDto(
+                serial = device.serial,
+                mode = detectionConfig.mode.name.lowercase(),
+                lens = detectionConfig.lens.name.lowercase(),
+                running = false,
+                model = File(detectionConfig.modelParam).name.removeSuffix(".ncnn.param").removeSuffix(".param"),
+                inputWidth = detectionConfig.inputWidth,
+                inputHeight = detectionConfig.inputHeight,
+                targetFps = detectionConfig.fps,
+                confidenceThreshold = detectionConfig.confidence,
+                icseeEvents24h = comparison.icseeEvents,
+                localDetections24h = comparison.localDetections,
+                matchedIcsee24h = comparison.matchedIcsee,
+                localOnly24h = comparison.localOnly,
+                icseeOnly24h = comparison.icseeOnly,
+            )
         }
     }
 
@@ -182,6 +229,8 @@ class CameraWorker(
             quality = activeStreamQuality.name,
             hasPreview = preview.exists() && preview.length() > 0L,
             lastFrameEpochMs = lastFrameEpochMs.get(),
+            detectionMode = detectionConfig.mode.name.lowercase(),
+            detectionActive = localDetector?.isHealthy() == true,
         )
     }
 
@@ -612,6 +661,7 @@ class CameraWorker(
                 conn.close()
                 if (activeConnection === conn) activeConnection = null
                 online.set(false)
+                localDetector?.onStreamReset()
                 synchronized(clipLock) {
                     finalizeActiveClipLocked()
                 }
@@ -645,6 +695,7 @@ class CameraWorker(
             currentConfigBlob = configBlob
         }
         val isKey = ringBuffer.pushVideo(annexB, now)
+        localDetector?.offerVideoUnit(if (isKey) prefixConfigIfNeeded(annexB) else annexB, isKey)
 
         // Fan out to Live WebSocket subscribers served by the primary stream.
         if (subscribers.isNotEmpty()) {
@@ -817,12 +868,28 @@ class CameraWorker(
                         pageSize = 50,
                     )
                     var newestMatchingKind: EventKind? = null
+                    val matchWindowMs = detectionConfig.matchWindowSeconds * 1_000L
                     for (ev in events) {
+                        val isPersonOrMotion = ev.kind == EventKind.HUMAN || ev.kind == EventKind.MOTION
+                        if (detectionConfig.mode == DetectionMode.LOCAL && isPersonOrMotion) {
+                            // Local detector owns HUMAN/MOTION alerts and HD recording triggers.
+                            continue
+                        }
                         val savedRow = persistEvent(ev)
-                        if (savedRow != null && initialSyncDone) {
-                            runCatching { onNewEvent(savedRow) }
-                            if (config.recording.motion.matches(ev.kind)) {
-                                newestMatchingKind = ev.kind
+                        if (savedRow != null) {
+                            if (detectionConfig.mode == DetectionMode.COMPARE && isPersonOrMotion) {
+                                db.linkUnmatchedDetectionsToIcseeEvent(
+                                    serial = device.serial,
+                                    icseeEventId = savedRow.id,
+                                    eventEpochMs = savedRow.epochMs,
+                                    windowMs = matchWindowMs,
+                                )
+                            }
+                            if (initialSyncDone) {
+                                runCatching { onNewEvent(savedRow) }
+                                if (detectionConfig.mode != DetectionMode.LOCAL && config.recording.motion.matches(ev.kind)) {
+                                    newestMatchingKind = ev.kind
+                                }
                             }
                         }
                     }
@@ -867,6 +934,103 @@ class CameraWorker(
             imagePath = relImagePath,
         )
         return if (db.upsertEvent(row)) row else null
+    }
+
+    internal fun handleLocalDetection(event: LocalDetectionEvent) {
+        if (detectionConfig.mode == DetectionMode.LOCAL) {
+            // Always extend HD recording deadline on confirmed detections (even during alert cooldown).
+            onMotionTrigger(EventKind.HUMAN, nowMs = event.epochMs)
+        }
+        if (!event.emitAlert) return
+
+        val scope = parentScope ?: return
+        scope.launch(Dispatchers.IO) {
+            persistLocalDetection(event)
+        }
+    }
+
+    private fun persistLocalDetection(event: LocalDetectionEvent) {
+        val safeSerial = sanitize(device.serial)
+        val detId = "${safeSerial}_loc_${NodeDatabase.sha256Hex("${event.epochMs}:${event.maxConfidence}").take(16)}"
+        val timeText = formatDateTime(event.epochMs, zone)
+        val boxesJson = META_JSON.encodeToString(ListSerializer(NodeDetectionBoxDto.serializer()), event.boxes)
+        val lensName = event.lens.name.lowercase()
+        val modeName = detectionConfig.mode.name.lowercase()
+        val modelName = File(detectionConfig.modelParam).name.removeSuffix(".ncnn.param").removeSuffix(".param")
+
+        val relImgPath = if (event.rgbFrame != null && detectionConfig.saveSnapshots) {
+            val subdir = if (detectionConfig.mode == DetectionMode.LOCAL) "events" else "detections"
+            val candidateRel = "$subdir/$safeSerial/$detId.jpg"
+            val target = File(dataDir, candidateRel)
+            val pixels = if (detectionConfig.annotateSnapshots) {
+                DetectionAnnotator.drawBoxes(event.rgbFrame, event.frameWidth, event.frameHeight, event.boxes)
+            } else {
+                event.rgbFrame
+            }
+            if (DetectionAnnotator.encodeRgbToJpeg(config.storage.ffmpegBin, pixels, event.frameWidth, event.frameHeight, target)) {
+                candidateRel
+            } else {
+                ""
+            }
+        } else {
+            ""
+        }
+
+        val matchWindowMs = detectionConfig.matchWindowSeconds * 1_000L
+        val matchedIcsee = db.findNearestIcseeEvent(device.serial, event.epochMs, matchWindowMs)?.id
+        val eventId = if (detectionConfig.mode == DetectionMode.LOCAL) detId else null
+
+        db.insertLocalDetection(
+            LocalDetectionRow(
+                id = detId,
+                serial = device.serial,
+                timeText = timeText,
+                epochMs = event.epochMs,
+                mode = modeName,
+                lens = lensName,
+                confidence = event.maxConfidence,
+                boxCount = event.boxes.size,
+                boxesJson = boxesJson,
+                imagePath = relImgPath,
+                matchedIcseeEventId = matchedIcsee,
+                eventId = eventId,
+            ),
+        )
+
+        if (detectionConfig.mode == DetectionMode.LOCAL) {
+            val confLabel = String.format(Locale.US, "%.2f", event.maxConfidence)
+            val row = EventRow(
+                id = detId,
+                serial = device.serial,
+                timeText = timeText,
+                epochMs = event.epochMs,
+                kind = EventKind.HUMAN.name,
+                rawEvent = "local:$modelName:$lensName:$confLabel",
+                channel = 0,
+                imagePath = relImgPath,
+                source = "local",
+                confidence = event.maxConfidence,
+                metadataJson = boxesJson,
+            )
+            if (db.upsertEvent(row)) {
+                runCatching { onNewEvent(row) }
+            }
+            log.info(
+                "Local person event {} ({} boxes, maxConf={}, lens={})",
+                detId,
+                event.boxes.size,
+                confLabel,
+                lensName,
+            )
+        } else {
+            log.info(
+                "Compare local detection {} ({} boxes, maxConf={}, matchedIcsee={})",
+                detId,
+                event.boxes.size,
+                String.format(Locale.US, "%.2f", event.maxConfidence),
+                matchedIcsee ?: "none",
+            )
+        }
     }
 
     private fun downloadSnapshot(url: String, target: File): Boolean {
