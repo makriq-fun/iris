@@ -26,6 +26,7 @@ data class PendingCameraLaunch(
     val serial: String,
     val recordingId: String? = null,
     val seekMs: Long = 0L,
+    val eventTime: Long = 0L,
 )
 
 class AppViewModel(val container: AppContainer) : ViewModel() {
@@ -201,9 +202,9 @@ class AppViewModel(val container: AppContainer) : ViewModel() {
         _pendingNodeUri.value = null
     }
 
-    fun onCameraNotificationLaunch(serial: String, recordingId: String?, seekMs: Long) {
+    fun onCameraNotificationLaunch(serial: String, recordingId: String?, seekMs: Long, eventTime: Long) {
         if (serial.isNotBlank()) {
-            _pendingCameraLaunch.value = PendingCameraLaunch(serial, recordingId, seekMs)
+            _pendingCameraLaunch.value = PendingCameraLaunch(serial, recordingId, seekMs, eventTime)
         }
     }
 

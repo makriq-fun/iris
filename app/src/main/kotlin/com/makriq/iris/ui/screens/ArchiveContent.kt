@@ -56,6 +56,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.unit.dp
 import com.makriq.iris.media.ArchiveItem
+import com.makriq.iris.media.ArchiveTimeline
+import com.makriq.iris.media.atTime
+import com.makriq.iris.media.clockAt
+import com.makriq.iris.media.isTriggered
+import androidx.compose.material3.Button
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.saveable.rememberSaveable
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.ui.ArchiveUiState
 import com.makriq.iris.ui.components.ExpressiveStateView
@@ -74,7 +81,7 @@ internal fun ArchiveTabContent(
     onSelectDay: (LocalDate) -> Unit,
     onSetPinnedOnly: (Boolean) -> Unit,
     onRefresh: () -> Unit,
-    onPlay: (serial: String, item: ArchiveItem, playlist: List<ArchiveItem>) -> Unit,
+    onPlay: (serial: String, item: ArchiveItem, playlist: List<ArchiveItem>, offset: Long) -> Unit,
     onTogglePin: (ArchiveItem) -> Unit,
     onDownload: (ArchiveItem) -> Unit,
     bottomBarPadding: PaddingValues,
@@ -177,9 +184,45 @@ internal fun ArchiveTabContent(
             }
             val byHour = remember(state.recordings) { recordingsByHour(state.recordings) }
             val selectedHour = hour?.takeIf { it in byHour }
-            val recordings = selectedHour?.let { byHour.getValue(it).map(ClipSpan::clip) } ?: state.recordings
+            val filtered = selectedHour?.let { byHour.getValue(it).map(ClipSpan::clip) } ?: state.recordings
 
-            if (!state.pinnedOnly && !state.loading && state.error == null && byHour.isNotEmpty()) {
+            val useTimeline = state.isNodeArchive && !state.pinnedOnly && !state.loading &&
+                state.recordings.isNotEmpty() && state.recordings.all { it.startEpochMs > 0L }
+            var showFiles by rememberSaveable { mutableStateOf(false) }
+            if (useTimeline) {
+                val clips = remember(state.recordings) { state.recordings.sortedBy { it.startEpochMs } }
+                val timeline = remember(clips, state.events) { ArchiveTimeline(clips, state.events) }
+                val zone = java.time.ZoneId.systemDefault()
+                val bounds = state.day.atStartOfDay(zone).toInstant().toEpochMilli() until
+                    state.day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                var time by rememberSaveable(activeSerial, state.day.toString()) {
+                    mutableStateOf(clips.last().startEpochMs.coerceIn(bounds))
+                }
+                val current = clips.atTime(time)
+                val following = clips.firstOrNull { it.startEpochMs > time }
+                val target = current ?: following ?: clips.last()
+                val seek = if (current != null) time else target.startEpochMs.coerceIn(bounds)
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
+                    TimeRuler(timeline, time, { time = it.coerceIn(bounds) }, overview = true, bounds = bounds)
+                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Button(onClick = {
+                            activeSerial?.let { onPlay(it, target, clips, seek - target.startEpochMs) }
+                        }) {
+                            Icon(Icons.Rounded.PlayArrow, null, Modifier.size(18.dp))
+                            Text(if (current != null) "Смотреть" else "С ${clockAt(seek)}")
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { showFiles = !showFiles }) {
+                            Text(if (showFiles) "Только события" else "Все записи")
+                        }
+                    }
+                    if (current == null) {
+                        Text("В выбранное время записи нет", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
+            if (!useTimeline && !state.pinnedOnly && !state.loading && state.error == null && byHour.isNotEmpty()) {
                 Spacer(Modifier.height(4.dp))
                 ArchiveHours(
                     hours = byHour,
@@ -189,6 +232,9 @@ internal fun ArchiveTabContent(
                 )
             }
 
+            val recordings = remember(filtered, useTimeline, showFiles) {
+                if (useTimeline && !showFiles) filtered.filter { it.isTriggered } else filtered
+            }
             Spacer(Modifier.height(8.dp))
 
             when {
@@ -227,6 +273,11 @@ internal fun ArchiveTabContent(
                     )
                 }
 
+                recordings.isEmpty() -> Text(
+                    "Нет отдельных записей событий. Выберите время на шкале или откройте все записи.",
+                    modifier = Modifier.padding(16.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
                 else -> {
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
@@ -253,7 +304,7 @@ internal fun ArchiveTabContent(
                                 shape = segmentedItemShape(idx, recordings.size),
                                 onClick = {
                                     val targetSerial = activeSerial ?: return@RecordingRow
-                                    onPlay(targetSerial, item, state.recordings)
+                                    onPlay(targetSerial, item, state.recordings, 0L)
                                 },
                                 onTogglePin = { onTogglePin(item) },
                                 onDownload = { onDownload(item) },

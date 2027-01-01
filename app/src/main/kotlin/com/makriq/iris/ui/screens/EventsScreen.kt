@@ -132,14 +132,14 @@ fun EventsScreen(
     onSelectFilter: (EventKind?) -> Unit,
     onRefresh: () -> Unit,
     onSaveBitmap: suspend (Bitmap) -> Boolean,
-    onOpenEventVideo: (serial: String, recordingId: String, seekMs: Long) -> Unit = { _, _, _ -> },
+    onOpenEventVideo: (serial: String, recordingId: String?, seekMs: Long, eventTime: Long) -> Unit = { _, _, _, _ -> },
     onSelectArchiveCamera: (String) -> Unit = {},
     onSelectArchiveDay: (LocalDate) -> Unit = {},
     onSetArchivePinnedOnly: (Boolean) -> Unit = {},
     onRefreshArchive: () -> Unit = {},
     onToggleArchivePin: suspend (ArchiveItem) -> Boolean = { false },
     onSaveArchiveRecording: suspend (ArchiveItem) -> Boolean = { false },
-    onOpenArchiveRecording: (serial: String, item: ArchiveItem, playlist: List<ArchiveItem>) -> Unit = { _, _, _ -> },
+    onOpenArchiveRecording: (serial: String, item: ArchiveItem, playlist: List<ArchiveItem>, offset: Long) -> Unit = { _, _, _, _ -> },
     bottomBarPadding: PaddingValues = PaddingValues(0.dp),
 ) {
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
@@ -427,10 +427,10 @@ fun EventsScreen(
                                                         timeline = true,
                                                         shape = MaterialTheme.shapes.large,
                                                         onClick = { openedEvent = event },
-                                                        onOpenVideo = event.recordingId?.let { recId ->
+                                                        onOpenVideo = event.takeIf { it.recordingId != null || it.epochMs > 0 }?.let { source ->
                                                             val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
                                                             if (targetSerial.isNotBlank()) {
-                                                                { onOpenEventVideo(targetSerial, recId, event.recordingOffsetSeconds * 1_000L) }
+                                                                { onOpenEventVideo(targetSerial, source.recordingId, event.recordingOffsetSeconds * 1_000L, event.epochMs) }
                                                             } else {
                                                                 null
                                                             }
@@ -485,12 +485,12 @@ fun EventsScreen(
     }
 
     openedEvent?.let { event ->
-        val videoAction = event.recordingId?.let { recId ->
+        val videoAction = event.takeIf { it.recordingId != null || it.epochMs > 0 }?.let { source ->
             val targetSerial = event.serial.ifBlank { state.selectedSerial.orEmpty() }
             if (targetSerial.isNotBlank()) {
                 {
                     openedEvent = null
-                    onOpenEventVideo(targetSerial, recId, event.recordingOffsetSeconds * 1_000L)
+                    onOpenEventVideo(targetSerial, source.recordingId, event.recordingOffsetSeconds * 1_000L, event.epochMs)
                 }
             } else {
                 null
@@ -604,7 +604,7 @@ internal fun <T> EventFilterMenu(
 }
 
 @Composable
-private fun EventImage(event: AlarmEvent, modifier: Modifier) {
+internal fun EventImage(event: AlarmEvent, modifier: Modifier) {
     AsyncImage(
         model = ImageRequest.Builder(LocalContext.current)
             .data(event.imageUrl)
@@ -917,7 +917,7 @@ internal fun EventPhotoDialog(
     }
 }
 
-private fun eventKindTitle(kind: EventKind): String = when (kind) {
+internal fun eventKindTitle(kind: EventKind): String = when (kind) {
     EventKind.HUMAN -> "Человек"
     EventKind.MOTION -> "Движение"
     EventKind.VEHICLE -> "Автомобиль"
@@ -929,7 +929,7 @@ private fun eventKindTitle(kind: EventKind): String = when (kind) {
     EventKind.OTHER -> "Событие"
 }
 
-private fun eventKindIcon(kind: EventKind): ImageVector = when (kind) {
+internal fun eventKindIcon(kind: EventKind): ImageVector = when (kind) {
     EventKind.HUMAN -> Icons.Rounded.Person
     EventKind.FACE -> Icons.Rounded.Face
     EventKind.VEHICLE -> Icons.Rounded.DirectionsCar

@@ -8,8 +8,13 @@ import com.makriq.iris.core.AppError
 import com.makriq.iris.core.toAppError
 import com.makriq.iris.data.AppContainer
 import com.makriq.iris.media.ArchiveItem
+import com.makriq.iris.protocol.alarm.AlarmClient
+import com.makriq.iris.protocol.alarm.AlarmEvent
+import java.time.Instant
+import java.time.ZoneId
 import com.makriq.iris.protocol.CameraConnection
 import com.makriq.iris.protocol.node.NodeRecordingDayDto
+import com.makriq.iris.protocol.node.NodeRecordingDto
 import com.makriq.iris.protocol.rps.RecordingEntry
 import java.time.LocalDate
 import kotlinx.coroutines.Dispatchers
@@ -19,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
 data class ArchiveUiState(
@@ -27,6 +33,7 @@ data class ArchiveUiState(
     val day: LocalDate = LocalDate.now(),
     val pinnedOnly: Boolean = false,
     val availableDays: Map<LocalDate, NodeRecordingDayDto> = emptyMap(),
+    val events: List<AlarmEvent> = emptyList(),
     val recordings: List<ArchiveItem> = emptyList(),
     val loading: Boolean = false,
     val refreshing: Boolean = false,
@@ -189,13 +196,14 @@ class ArchiveViewModel(private val container: AppContainer) : ViewModel() {
             _uiState.update {
                 it.copy(
                     isNodeArchive = isNodeMode,
+                    events = if (isRefresh) it.events else emptyList(),
                     loading = !isRefresh,
                     refreshing = isRefresh,
                     error = null,
                 )
             }
             val result = fetchRecordings(serial, day, pinnedOnly)
-            if (_uiState.value.selectedSerial != serial) return@launch
+            if (!isActive || _uiState.value.selectedSerial != serial) return@launch
             result.fold(
                 onSuccess = { list ->
                     _uiState.update {
@@ -218,6 +226,11 @@ class ArchiveViewModel(private val container: AppContainer) : ViewModel() {
                     }
                 },
             )
+            val node = container.account.currentNodeClient
+            if (node != null && !pinnedOnly && result.isSuccess) {
+                val events = runCatching { node.fetchEvents(serial, 500) }.getOrNull() ?: return@launch
+                if (isActive) _uiState.update { it.copy(events = events.map { row -> node.toAlarmEvent(row, serial) }) }
+            }
         }
     }
 
@@ -229,22 +242,15 @@ class ArchiveViewModel(private val container: AppContainer) : ViewModel() {
         val node = container.account.currentNodeClient
         if (node != null) {
             return runCatching {
-                node.fetchRecordings(serial, day, pinnedOnly = pinnedOnly).map { dto ->
-                    ArchiveItem(
-                        entry = RecordingEntry(
-                            fileName = dto.fileName.ifBlank { "${dto.id}.mp4" },
-                            startTime = dto.startTime,
-                            endTime = dto.endTime,
-                            durationSeconds = dto.durationSeconds,
-                            channel = 0,
-                            fileLength = dto.sizeBytes,
-                        ),
-                        nodeRecordingId = dto.id,
-                        triggerKind = dto.triggerKind,
-                        sizeBytes = dto.sizeBytes,
-                        startEpochMs = dto.startEpochMs,
-                        pinned = dto.pinned,
-                    )
+                if (pinnedOnly) {
+                    node.fetchRecordings(serial, day, pinnedOnly = true).map { it.toArchiveItem() }
+                } else {
+                    val zone = ZoneId.systemDefault()
+                    val from = day.atStartOfDay(zone).toInstant().toEpochMilli()
+                    val to = day.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+                    node.recordingWindow(serial, from - 3_600_000L, to - 1)
+                        .filter { it.startEpochMs <= 0 || it.startEpochMs + it.durationSeconds * 1000L > from }
+                        .map { it.toArchiveItem() }
                 }
             }
         }
@@ -280,3 +286,22 @@ class ArchiveViewModel(private val container: AppContainer) : ViewModel() {
             }
     }
 }
+
+private fun localTime(time: Long): String =
+    Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()).format(AlarmClient.TIME_FORMAT)
+
+internal fun NodeRecordingDto.toArchiveItem() = ArchiveItem(
+    entry = RecordingEntry(
+        fileName = fileName.ifBlank { "${id}.mp4" },
+        startTime = if (startEpochMs > 0) localTime(startEpochMs) else startTime,
+        endTime = if (startEpochMs > 0) localTime(startEpochMs + durationSeconds * 1000L) else endTime,
+        durationSeconds = durationSeconds,
+        channel = 0,
+        fileLength = sizeBytes,
+    ),
+    nodeRecordingId = id,
+    triggerKind = triggerKind,
+    sizeBytes = sizeBytes,
+    startEpochMs = startEpochMs,
+    pinned = pinned,
+)

@@ -93,6 +93,7 @@ import com.makriq.iris.ui.theme.IrisTheme
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.launch
+import com.makriq.iris.media.atTime
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -104,6 +105,7 @@ private data class LiveDest(
     val recordingId: String? = null,
     val seekMs: Long = 0L,
     val archiveToken: Long = 0L,
+    val eventTime: Long = 0L,
 )
 
 private data class TopTab(
@@ -142,6 +144,7 @@ fun IrisApp(
                 incomingCameraLaunch.serial,
                 incomingCameraLaunch.recordingId,
                 incomingCameraLaunch.seekMs,
+                incomingCameraLaunch.eventTime,
             )
             onConsumeIncomingCameraLaunch()
         }
@@ -236,6 +239,7 @@ private fun SignedInShell(
                     serial = target.serial,
                     recordingId = target.recordingId,
                     seekMs = target.seekMs,
+                    eventTime = target.eventTime,
                 ),
             )
         }
@@ -395,12 +399,13 @@ private fun SignedInShell(
                             onSelectFilter = eventsVm::selectFilter,
                             onRefresh = eventsVm::refresh,
                             onSaveBitmap = eventsVm::saveEventBitmap,
-                            onOpenEventVideo = { serial, recordingId, seekMs ->
+                            onOpenEventVideo = { serial, recordingId, seekMs, eventTime ->
                                 navController.navigate(
                                     LiveDest(
                                         serial = serial,
                                         recordingId = recordingId,
                                         seekMs = seekMs,
+                                        eventTime = eventTime,
                                     ),
                                 )
                             },
@@ -410,18 +415,18 @@ private fun SignedInShell(
                             onRefreshArchive = archiveVm::refresh,
                             onToggleArchivePin = archiveVm::togglePinRecording,
                             onSaveArchiveRecording = archiveVm::saveNodeRecording,
-                            onOpenArchiveRecording = { serial, item, playlist ->
+                            onOpenArchiveRecording = { serial, item, playlist, offset ->
                                 val token = container.stageArchivePlayback(
                                     serial = serial,
                                     item = item,
                                     playlist = playlist,
-                                    seekMs = 0L,
+                                    seekMs = offset,
                                 )
                                 navController.navigate(
                                     LiveDest(
                                         serial = serial,
                                         recordingId = item.nodeRecordingId,
-                                        seekMs = 0L,
+                                        seekMs = offset,
                                         archiveToken = token,
                                     ),
                                 )
@@ -473,6 +478,7 @@ private fun SignedInShell(
                         initialRecordingId = dest.recordingId,
                         initialSeekMs = dest.seekMs,
                         archiveToken = dest.archiveToken,
+                        eventTime = dest.eventTime,
                     ),
                 )
                 val device = liveVm.device
@@ -496,10 +502,27 @@ private fun SignedInShell(
 
                 val playback by liveVm.playbackState.collectAsStateWithLifecycle()
 
+                val timeline by liveVm.timeline.collectAsStateWithLifecycle()
                 LiveScreen(
                     device = device,
+                    cameras = devices,
+                    onSwitchCamera = switch@{ serial, time ->
+                        val node = container.account.currentNodeClient ?: return@switch false
+                        val rows = runCatching { node.recordingWindow(serial, time - 3_600_000, time) }
+                            .getOrNull() ?: return@switch false
+                        val item = rows.map { it.toArchiveItem() }.sortedBy { it.startEpochMs }.atTime(time)
+                            ?: return@switch false
+                        val offset = time - item.startEpochMs
+                        val token = container.stageArchivePlayback(serial, item, listOf(item), offset)
+                        navController.navigate(LiveDest(serial, item.nodeRecordingId, offset, token)) {
+                            popUpTo<LiveDest> { inclusive = true }
+                        }
+                        true
+                    },
                     isNodeMode = liveVm.isNodeMode,
                     state = playback,
+                    timeline = timeline,
+                    onSeekTime = liveVm::seekTime,
                     onBack = { navController.popBackStack() },
                     onAttachSurface = liveVm::attachSurface,
                     onQuality = liveVm::setQuality,

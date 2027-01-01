@@ -37,6 +37,7 @@ object EventNotificationManager {
 
     const val EXTRA_SERIAL = "iris_extra_serial"
     const val EXTRA_RECORDING_ID = "iris_extra_recording_id"
+    const val EXTRA_EVENT_TIME = "iris_event_time"
     const val EXTRA_SEEK_MS = "iris_extra_seek_ms"
 
     private val seenEventIds: MutableSet<String> = Collections.synchronizedSet(LinkedHashSet())
@@ -220,6 +221,7 @@ object EventNotificationManager {
         val openIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_SERIAL, serial)
+            putExtra(EXTRA_EVENT_TIME, epochMs)
             if (!recordingId.isNullOrBlank()) {
                 putExtra(EXTRA_RECORDING_ID, recordingId)
                 putExtra(EXTRA_SEEK_MS, recordingOffsetSeconds.coerceAtLeast(0) * 1_000L)

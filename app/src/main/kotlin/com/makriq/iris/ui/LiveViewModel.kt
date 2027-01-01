@@ -9,6 +9,16 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.makriq.iris.data.AppContainer
 import com.makriq.iris.media.LivePlayer
+import com.makriq.iris.media.ArchiveTimeline
+import com.makriq.iris.media.atTime
+import com.makriq.iris.media.endMs
+import com.makriq.iris.media.eventStart
+import com.makriq.iris.media.PlayPhase
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import java.time.Instant
+import java.time.ZoneId
 import com.makriq.iris.media.PlaybackState
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.rps.PtzDirection
@@ -26,6 +36,7 @@ class LiveViewModel(
     initialRecordingId: String? = null,
     initialSeekMs: Long = 0L,
     archiveToken: Long = 0L,
+    eventTime: Long = 0L,
 ) : ViewModel() {
 
     val device: CameraDevice? get() = container.account.camera(serial)
@@ -34,16 +45,79 @@ class LiveViewModel(
     private val player = LivePlayer(context.applicationContext, container, viewModelScope)
     val playbackState: StateFlow<PlaybackState> = player.state
 
+    private val history = MutableStateFlow(ArchiveTimeline(origin = if (isNodeMode) eventTime else 0L))
+    val timeline: StateFlow<ArchiveTimeline> = history
+    private var foreground = true
+
     init {
         val staged = container.consumeArchivePlayback(archiveToken, serial)
-        player.open(
-            serial = serial,
-            quality = container.settings.quality.value,
-            initialRecordingId = initialRecordingId,
-            initialSeekMs = staged?.seekMs ?: initialSeekMs,
-            initialArchive = staged?.item,
-            initialPlaylist = staged?.playlist.orEmpty(),
-        )
+        val node = container.account.currentNodeClient
+        val anchor = staged?.item?.startEpochMs ?: eventTime
+        val quality = container.settings.quality.value
+        if (node == null || anchor <= 0L) {
+            player.open(serial, quality, initialRecordingId, initialSeekMs, staged?.item, staged?.playlist.orEmpty())
+        } else {
+            viewModelScope.launch {
+                val zone = ZoneId.systemDefault()
+                var day = Instant.ofEpochMilli(anchor).atZone(zone).toLocalDate()
+                var first = true
+                var waitingForEvent = false
+                while (isActive) {
+                    // Include segments spanning midnight and preload the following day.
+                    val from = day.atStartOfDay(zone).toInstant().toEpochMilli() - 3_600_000L
+                    val to = day.plusDays(2).atStartOfDay(zone).toInstant().toEpochMilli() - 1
+                    val rows = runCatching { node.recordingWindow(serial, from, to) }.getOrNull()
+                    if (!isActive) break
+                    val clips = rows?.map { it.toArchiveItem() }?.sortedBy { it.startEpochMs }
+                        ?: history.value.clips.ifEmpty { staged?.playlist.orEmpty().sortedBy { it.startEpochMs } }
+                    val changed = first || clips != history.value.clips
+                    history.value = history.value.copy(clips = clips)
+                    val start = if (eventTime > 0) clips.eventStart(eventTime) else null
+                    val target = start?.let { clips.atTime(it) }
+                        ?: clips.find { it.nodeRecordingId == initialRecordingId } ?: staged?.item
+                    if (first) {
+                        val offset = if (start != null && target != null) start - target.startEpochMs else initialSeekMs
+                        waitingForEvent = target == null && initialRecordingId == null
+                        player.open(serial, quality, initialRecordingId, offset, target, clips)
+                        if (!foreground) player.onBackground()
+                        first = false
+                    } else if (changed) {
+                        player.updatePlaylist(clips)
+                    }
+                    if (changed) {
+                        val events = runCatching { node.fetchEvents(serial, 500) }.getOrNull()
+                        if (events != null) {
+                            history.value = history.value.copy(events = events.map { node.toAlarmEvent(it, serial) })
+                        }
+                    }
+                    while (isActive) {
+                        delay(5_000)
+                        if (!foreground) continue
+                        val state = playbackState.value
+                        if (state.isLive) {
+                            if (!waitingForEvent || start != null || System.currentTimeMillis() - anchor > 3_600_000L) return@launch
+                            break
+                        }
+                        val current = Instant.ofEpochMilli(state.clipStartMs).atZone(zone).toLocalDate()
+                        if (state.clipStartMs > 0 && current != day) {
+                            day = current
+                            break
+                        }
+                        val edge = clips.lastOrNull()?.endMs ?: anchor
+                        val waiting = state.phase == PlayPhase.PlaybackFinished && !state.hasNextArchive
+                        val nearEnd = !state.isMediaPaused && edge - state.clipStartMs - state.positionMs < 20_000L
+                        if (System.currentTimeMillis() - edge < 3_600_000L && (waiting || nearEnd)) break
+                    }
+                }
+            }
+        }
+    }
+
+    fun seekTime(time: Long) {
+        val clips = history.value.clips
+        val item = clips.atTime(time) ?: return
+        if (playbackState.value.isLive) player.playArchive(item, time - item.startEpochMs, clips)
+        else player.seekArchive(item, time - item.startEpochMs)
     }
 
     fun attachSurface(surface: Surface?) = player.attachSurface(surface)
@@ -57,8 +131,14 @@ class LiveViewModel(
     fun retry() = player.retry()
     fun returnToLive() = player.returnToLive()
     fun ptz(direction: PtzDirection, pressed: Boolean) = player.ptz(direction, pressed)
-    fun onBackground() = player.onBackground()
-    fun onForeground() = player.onForeground()
+    fun onBackground() {
+        foreground = false
+        player.onBackground()
+    }
+    fun onForeground() {
+        foreground = true
+        player.onForeground()
+    }
 
     suspend fun toggleCurrentRecordingPinned(): Pair<String, Boolean>? {
         val node = container.account.currentNodeClient ?: return null
@@ -107,11 +187,12 @@ class LiveViewModel(
             initialRecordingId: String? = null,
             initialSeekMs: Long = 0L,
             archiveToken: Long = 0L,
+            eventTime: Long = 0L,
         ): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T =
-                    LiveViewModel(context, container, serial, initialRecordingId, initialSeekMs, archiveToken) as T
+                    LiveViewModel(context, container, serial, initialRecordingId, initialSeekMs, archiveToken, eventTime) as T
             }
     }
 }
