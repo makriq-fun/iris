@@ -45,7 +45,17 @@
       "window": 3,
       "maxWindowSeconds": 4.0
     },
+    "motion": {
+      "enabled": true,
+      "pixelThreshold": 14,
+      "minChangedRatio": 0.08,
+      "maxGlobalChangedRatio": 0.60,
+      "backgroundAlpha": 0.04
+    },
     "cooldownSeconds": 30,
+    "minBoxWidth": 0.025,
+    "minAspectRatio": 0.08,
+    "maxAspectRatio": 0.75,
     "threads": 2,
     "cpuCores": "",
     "fp16": true,

@@ -38,35 +38,216 @@ data class FilterOutcome(
     val emitAlert: Boolean,
     val droppedByZone: Int,
     val droppedBySize: Int,
+    val droppedByMotion: Int = 0,
 )
 
 /**
+ * Lightweight background-subtraction motion gate operating on a downsampled luma grid.
+ *
+ * Compensates for global exposure/cloud brightness shifts and fast-adapts on sudden
+ * full-frame transitions (IR cut switch, reconnect, strong glare) while filtering out
+ * stationary false positives (walls, shadows, garden clutter, hanging cloth).
+ */
+class MotionGate(private val config: DetectionMotionConfig) {
+
+    data class FrameAnalysis(
+        val ready: Boolean,
+        val globalShift: Boolean,
+        val gridW: Int,
+        val gridH: Int,
+        val changed: BooleanArray?,
+        val globalChangedRatio: Double,
+    ) {
+        fun changedRatioIn(rect: NormalizedRect): Double {
+            val mask = changed ?: return 0.0
+            if (!ready || globalShift || gridW <= 0 || gridH <= 0) return 0.0
+            val gx0 = (rect.x0 * gridW).toInt().coerceIn(0, gridW - 1)
+            val gy0 = (rect.y0 * gridH).toInt().coerceIn(0, gridH - 1)
+            val gx1 = (kotlin.math.ceil(rect.x1 * gridW).toInt() - 1).coerceIn(gx0, gridW - 1)
+            val gy1 = (kotlin.math.ceil(rect.y1 * gridH).toInt() - 1).coerceIn(gy0, gridH - 1)
+            var total = 0
+            var active = 0
+            for (gy in gy0..gy1) {
+                val rowOff = gy * gridW
+                for (gx in gx0..gx1) {
+                    total++
+                    if (mask[rowOff + gx]) active++
+                }
+            }
+            return if (total > 0) active.toDouble() / total else 0.0
+        }
+
+        companion object {
+            val UNAVAILABLE = FrameAnalysis(
+                ready = false,
+                globalShift = false,
+                gridW = 0,
+                gridH = 0,
+                changed = null,
+                globalChangedRatio = 0.0,
+            )
+        }
+    }
+
+    private var bg: FloatArray? = null
+    private var bgW: Int = 0
+    private var bgH: Int = 0
+
+    @Synchronized
+    fun reset() {
+        bg = null
+        bgW = 0
+        bgH = 0
+    }
+
+    @Synchronized
+    fun analyze(rgb: ByteArray, width: Int, height: Int): FrameAnalysis {
+        if (!config.enabled || width <= 0 || height <= 0 || rgb.size < width * height * 3) {
+            return FrameAnalysis.UNAVAILABLE
+        }
+        val gw = (width / 8).coerceIn(16, 80).coerceAtMost(width)
+        val gh = (height / 8).coerceIn(9, 45).coerceAtMost(height)
+        val cells = gw * gh
+        val cur = FloatArray(cells)
+
+        for (gy in 0 until gh) {
+            val y0 = (gy * height) / gh
+            val y1 = (((gy + 1) * height) / gh).coerceAtLeast(y0 + 1).coerceAtMost(height)
+            val yStep = ((y1 - y0) / 4).coerceAtLeast(1)
+            for (gx in 0 until gw) {
+                val x0 = (gx * width) / gw
+                val x1 = (((gx + 1) * width) / gw).coerceAtLeast(x0 + 1).coerceAtMost(width)
+                val xStep = ((x1 - x0) / 4).coerceAtLeast(1)
+                var sum = 0
+                var count = 0
+                var y = y0
+                while (y < y1) {
+                    val rowOff = y * width * 3
+                    var x = x0
+                    while (x < x1) {
+                        val idx = rowOff + x * 3
+                        val r = rgb[idx].toInt() and 0xFF
+                        val g = rgb[idx + 1].toInt() and 0xFF
+                        val b = rgb[idx + 2].toInt() and 0xFF
+                        sum += (r * 77 + g * 150 + b * 29) ushr 8
+                        count++
+                        x += xStep
+                    }
+                    y += yStep
+                }
+                cur[gy * gw + gx] = if (count > 0) sum.toFloat() / count else 0f
+            }
+        }
+
+        val prevBg = bg
+        if (prevBg == null || bgW != gw || bgH != gh) {
+            bg = cur
+            bgW = gw
+            bgH = gh
+            return FrameAnalysis(
+                ready = false,
+                globalShift = false,
+                gridW = gw,
+                gridH = gh,
+                changed = null,
+                globalChangedRatio = 0.0,
+            )
+        }
+
+        var shiftSum = 0.0
+        for (i in 0 until cells) {
+            shiftSum += (cur[i] - prevBg[i])
+        }
+        val meanShift = (shiftSum / cells).toFloat()
+        val threshold = config.pixelThreshold.toFloat()
+
+        val changed = BooleanArray(cells)
+        var changedCount = 0
+        for (i in 0 until cells) {
+            val diff = kotlin.math.abs((cur[i] - prevBg[i]) - meanShift)
+            if (diff >= threshold) {
+                changed[i] = true
+                changedCount++
+            }
+        }
+
+        val globalRatio = changedCount.toDouble() / cells
+        if (globalRatio > config.maxGlobalChangedRatio) {
+            // Sudden whole-frame brightness/scene jump (IR cut, glare, exposure): re-sync fast.
+            for (i in 0 until cells) {
+                prevBg[i] += 0.5f * (cur[i] - prevBg[i])
+            }
+            return FrameAnalysis(
+                ready = true,
+                globalShift = true,
+                gridW = gw,
+                gridH = gh,
+                changed = changed,
+                globalChangedRatio = globalRatio,
+            )
+        }
+
+        val bgAlpha = config.backgroundAlpha.toFloat()
+        val fgAlpha = bgAlpha * 0.5f
+        for (i in 0 until cells) {
+            val a = if (changed[i]) fgAlpha else bgAlpha
+            prevBg[i] += a * (cur[i] - prevBg[i])
+        }
+
+        return FrameAnalysis(
+            ready = true,
+            globalShift = false,
+            gridW = gw,
+            gridH = gh,
+            changed = changed,
+            globalChangedRatio = globalRatio,
+        )
+    }
+}
+
+/**
  * Pure deterministic detection post-processor:
- * - score, top-class, bounding-box size, and exclusion-zone filtering
+ * - score, top-class, bounding-box size/aspect-ratio, exclusion-zone, and motion-gate filtering
  * - sliding-window multi-frame confirmation (`hits` within last `window` frames and `maxWindowSeconds`)
- * - alert cooldown (while keeping `confirmed=true` so HD recording extends seamlessly)
+ * - alert cooldown (while keeping `confirmed=true` so active HD recordings extend seamlessly)
  */
 class DetectionFilter(private val config: DetectionConfig) {
     private data class WindowHit(val epochMs: Long, val hasDetection: Boolean)
 
     private val history = ArrayDeque<WindowHit>()
+    private val motionGate = MotionGate(config.motion)
     private var lastEmitMs: Long = 0L
 
     val rawDetections = AtomicLong(0L)
     val filteredByZone = AtomicLong(0L)
     val filteredBySize = AtomicLong(0L)
+    val filteredByMotion = AtomicLong(0L)
     val confirmedFrames = AtomicLong(0L)
     val eventsTriggered = AtomicLong(0L)
 
     @Synchronized
     fun resetWindow() {
         history.clear()
+        motionGate.reset()
     }
 
     @Synchronized
-    fun evaluate(rawBoxes: List<NodeDetectionBoxDto>, epochMs: Long): FilterOutcome {
+    fun evaluate(
+        rawBoxes: List<NodeDetectionBoxDto>,
+        epochMs: Long,
+        rgbFrame: ByteArray? = null,
+        frameWidth: Int = 0,
+        frameHeight: Int = 0,
+    ): FilterOutcome {
+        val motionAnalysis = if (config.motion.enabled && rgbFrame != null && frameWidth > 0 && frameHeight > 0) {
+            motionGate.analyze(rgbFrame, frameWidth, frameHeight)
+        } else {
+            null
+        }
+
         var droppedZone = 0
         var droppedSize = 0
+        var droppedMotion = 0
         val kept = ArrayList<NodeDetectionBoxDto>(rawBoxes.size)
 
         for (box in rawBoxes) {
@@ -79,7 +260,14 @@ class DetectionFilter(private val config: DetectionConfig) {
             val h = (box.y1 - box.y0).coerceAtLeast(0.0)
             val w = (box.x1 - box.x0).coerceAtLeast(0.0)
             val area = w * h
-            if (h < config.minBoxHeight || h > config.maxBoxHeight || area < config.minBoxArea) {
+            val aspectRatio = if (h > 0.0) w / h else 0.0
+            if (h < config.minBoxHeight ||
+                h > config.maxBoxHeight ||
+                w < config.minBoxWidth ||
+                area < config.minBoxArea ||
+                aspectRatio < config.minAspectRatio ||
+                aspectRatio > config.maxAspectRatio
+            ) {
                 droppedSize++
                 continue
             }
@@ -90,11 +278,21 @@ class DetectionFilter(private val config: DetectionConfig) {
                 droppedZone++
                 continue
             }
+            if (motionAnalysis != null) {
+                val hasMotion = motionAnalysis.ready &&
+                    !motionAnalysis.globalShift &&
+                    motionAnalysis.changedRatioIn(rect) >= config.motion.minChangedRatio
+                if (!hasMotion) {
+                    droppedMotion++
+                    continue
+                }
+            }
             kept += box
         }
 
         if (droppedZone > 0) filteredByZone.addAndGet(droppedZone.toLong())
         if (droppedSize > 0) filteredBySize.addAndGet(droppedSize.toLong())
+        if (droppedMotion > 0) filteredByMotion.addAndGet(droppedMotion.toLong())
 
         val hasDet = kept.isNotEmpty()
         history.addLast(WindowHit(epochMs, hasDet))
@@ -126,6 +324,7 @@ class DetectionFilter(private val config: DetectionConfig) {
             emitAlert = emitAlert,
             droppedByZone = droppedZone,
             droppedBySize = droppedSize,
+            droppedByMotion = droppedMotion,
         )
     }
 
@@ -397,6 +596,7 @@ class LocalDetector(
     private val running = AtomicBoolean(false)
     private val detectorHealthy = AtomicBoolean(false)
     private val streamResetRequested = AtomicBoolean(false)
+    private val awaitingKeyframe = AtomicBoolean(true)
     private val framesProcessed = AtomicLong(0L)
     private val framesDropped = AtomicLong(0L)
     private val restarts = AtomicLong(0L)
@@ -473,13 +673,22 @@ class LocalDetector(
     /** Non-blocking enqueue of an Annex-B HEVC frame from the camera worker. */
     fun offerVideoUnit(annexBWithConfigIfKey: ByteArray, isKey: Boolean) {
         if (!running.get() || annexBWithConfigIfKey.isEmpty()) return
+        if (awaitingKeyframe.get()) {
+            if (!isKey) {
+                framesDropped.incrementAndGet()
+                return
+            }
+            awaitingKeyframe.set(false)
+        }
         val packet = VideoPacket(annexBWithConfigIfKey, isKey)
         if (!videoQueue.offer(packet)) {
             // Queue is full: drop old packets and wait for the next keyframe to resync cleanly.
             videoQueue.clear()
             if (isKey) {
+                awaitingKeyframe.set(false)
                 videoQueue.offer(packet)
             } else {
+                awaitingKeyframe.set(true)
                 framesDropped.incrementAndGet()
             }
         }
@@ -489,6 +698,7 @@ class LocalDetector(
     fun onStreamReset() {
         if (!running.get()) return
         streamResetRequested.set(true)
+        awaitingKeyframe.set(true)
         videoQueue.clear()
         filter.resetWindow()
         frameLock.withLock {
@@ -516,6 +726,7 @@ class LocalDetector(
             rawDetections = filter.rawDetections.get(),
             filteredByZone = filter.filteredByZone.get(),
             filteredBySize = filter.filteredBySize.get(),
+            filteredByMotion = filter.filteredByMotion.get(),
             confirmedFrames = filter.confirmedFrames.get(),
             eventsTriggered = filter.eventsTriggered.get(),
             restarts = restarts.get(),
@@ -645,7 +856,7 @@ class LocalDetector(
         latency.record(msg.inferMs)
 
         val boxes = with(DetectorProtocol) { msg.toBoxes() }
-        val outcome = filter.evaluate(boxes, slot.epochMs)
+        val outcome = filter.evaluate(boxes, slot.epochMs, slot.rgb, frameWidth, frameHeight)
         if (outcome.confirmed && outcome.keptBoxes.isNotEmpty()) {
             lastDetectionEpochMs.set(slot.epochMs)
             val maxConf = outcome.keptBoxes.maxOf { it.score }

@@ -113,6 +113,7 @@ class CameraWorker(
     private val clipLock = Any()
     private var activeClip: Mp4Muxer.ClipWriter? = null
     private var activeClipTrigger: String = "continuous"
+    private var pendingMotionTrigger: String = "human"
     private var motionDeadlineMs: Long = 0L
     private var currentConfigBlob: ByteArray? = null
 
@@ -474,8 +475,12 @@ class CameraWorker(
             motionDeadlineMs = maxOf(motionDeadlineMs, nowMs + postMs)
             when (mode) {
                 RecordingMode.SD_CONTINUOUS_HD_MOTION -> {
-                    activeClipTrigger = kind.name.lowercase()
-                    if (activeStreamQuality != StreamQuality.HD) {
+                    pendingMotionTrigger = kind.name.lowercase()
+                    if (activeStreamQuality == StreamQuality.HD) {
+                        // Already recording HD: update active clip trigger.
+                        activeClipTrigger = pendingMotionTrigger
+                    } else {
+                        // Keep open SD clip labeled continuous_sd; HD clip picks up pendingMotionTrigger.
                         interruptForHdSwitch = true
                     }
                 }
@@ -776,9 +781,7 @@ class CameraWorker(
                         val writer = muxer.ClipWriter(startEpochMs = now)
                         writer.writeVideo(prefixConfigIfNeeded(annexB), now)
                         activeClip = writer
-                        if (!isHdSession) {
-                            activeClipTrigger = "continuous_sd"
-                        }
+                        activeClipTrigger = if (isHdSession) pendingMotionTrigger else "continuous_sd"
                         recordingActive.set(true)
                     } else {
                         activeClip?.writeVideo(annexB, now)
@@ -936,10 +939,22 @@ class CameraWorker(
         return if (db.upsertEvent(row)) row else null
     }
 
+    private fun isMotionRecordingActive(nowMs: Long): Boolean = synchronized(clipLock) {
+        when (mode) {
+            RecordingMode.SD_CONTINUOUS_HD_MOTION ->
+                activeStreamQuality == StreamQuality.HD || nowMs < motionDeadlineMs
+            RecordingMode.MOTION -> activeClip != null || nowMs < motionDeadlineMs
+            RecordingMode.CONTINUOUS, RecordingMode.SD_SYNC, RecordingMode.OFF -> false
+        }
+    }
+
     internal fun handleLocalDetection(event: LocalDetectionEvent) {
         if (detectionConfig.mode == DetectionMode.LOCAL) {
-            // Always extend HD recording deadline on confirmed detections (even during alert cooldown).
-            onMotionTrigger(EventKind.HUMAN, nowMs = event.epochMs)
+            // Switch SD->HD only on alert events (past cooldown); during cooldown only extend
+            // an already-active motion/HD window so repeated noise cannot thrash the stream.
+            if (event.emitAlert || isMotionRecordingActive(event.epochMs)) {
+                onMotionTrigger(EventKind.HUMAN, nowMs = event.epochMs)
+            }
         }
         if (!event.emitAlert) return
 

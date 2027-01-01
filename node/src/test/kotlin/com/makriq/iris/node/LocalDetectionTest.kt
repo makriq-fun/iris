@@ -472,6 +472,223 @@ class LocalDetectionTest {
         }
     }
 
+    @Test
+    fun `DetectionFilter suppresses static boxes, narrow slivers, wide blobs, and global lighting shifts`() {
+        val w = 160
+        val h = 90
+        fun makeFrame(fill: Int = 100, block: ((Int, Int) -> Int)? = null): ByteArray {
+            val out = ByteArray(w * h * 3)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val v = (block?.invoke(x, y) ?: fill).coerceIn(0, 255).toByte()
+                    val i = (y * w + x) * 3
+                    out[i] = v
+                    out[i + 1] = v
+                    out[i + 2] = v
+                }
+            }
+            return out
+        }
+
+        val cfg = DetectionConfig(
+            mode = DetectionMode.LOCAL,
+            confidence = 0.40,
+            confirm = DetectionConfirmConfig(hits = 2, window = 3, maxWindowSeconds = 4.0),
+            motion = DetectionMotionConfig(
+                enabled = true,
+                pixelThreshold = 14,
+                minChangedRatio = 0.08,
+                maxGlobalChangedRatio = 0.60,
+                backgroundAlpha = 0.04,
+            ),
+            minBoxWidth = 0.025,
+            minAspectRatio = 0.08,
+            maxAspectRatio = 0.75,
+        )
+        val filter = DetectionFilter(cfg)
+
+        val bgFrame = makeFrame(fill = 90)
+        val staticBox = NodeDetectionBoxDto(x0 = 0.62, y0 = 0.52, x1 = 0.74, y1 = 0.98, score = 0.43)
+        val sliverBox = NodeDetectionBoxDto(x0 = 0.28, y0 = 0.54, x1 = 0.30, y1 = 0.65, score = 0.45) // w=0.020
+        val wideShadowBox = NodeDetectionBoxDto(x0 = 0.35, y0 = 0.52, x1 = 0.74, y1 = 0.99, score = 0.42) // w/h=0.83
+        val gatePersonBox = NodeDetectionBoxDto(x0 = 0.40, y0 = 0.20, x1 = 0.46, y1 = 0.50, score = 0.65) // w/h=0.20
+
+        // Frame 1 initializes background -> static box dropped (no confirmation).
+        val o0 = filter.evaluate(listOf(staticBox, sliverBox, wideShadowBox), 1_000L, bgFrame, w, h)
+        assertTrue(o0.keptBoxes.isEmpty())
+        assertEquals(2, o0.droppedBySize)
+        assertEquals(1, o0.droppedByMotion)
+
+        // Repeated identical frame -> static box still dropped.
+        val o1 = filter.evaluate(listOf(staticBox), 1_500L, bgFrame, w, h)
+        assertTrue(o1.keptBoxes.isEmpty())
+        assertEquals(1, o1.droppedByMotion)
+
+        // Uniform exposure shift (+35 brightness across whole frame) -> still dropped.
+        val brighterFrame = makeFrame(fill = 125)
+        val o2 = filter.evaluate(listOf(staticBox), 2_000L, brighterFrame, w, h)
+        assertTrue(o2.keptBoxes.isEmpty())
+        assertEquals(1, o2.droppedByMotion)
+
+        // Sudden localized global noise / IR switch (>60% changed wildly) -> dropped cleanly.
+        val irSwitchFrame = makeFrame { x, y -> if ((x / 8 + y / 8) % 2 == 0) 20 else 230 }
+        val o3 = filter.evaluate(listOf(gatePersonBox), 2_500L, irSwitchFrame, w, h)
+        assertTrue(o3.keptBoxes.isEmpty())
+        assertEquals(1, o3.droppedByMotion)
+
+        // Reset and run real moving person inside gatePersonBox -> passes and confirms in 2 hits.
+        filter.resetWindow()
+        val fInit = filter.evaluate(emptyList(), 10_000L, bgFrame, w, h)
+        assertFalse(fInit.confirmed)
+        val personFrame = makeFrame { x, y ->
+            if (x in (0.41 * w).toInt()..(0.45 * w).toInt() && y in (0.22 * h).toInt()..(0.48 * h).toInt()) 210 else 90
+        }
+        val p1 = filter.evaluate(listOf(gatePersonBox, staticBox), 10_500L, personFrame, w, h)
+        assertEquals(1, p1.keptBoxes.size)
+        assertEquals(1, p1.droppedByMotion)
+        assertFalse(p1.confirmed)
+
+        val p2 = filter.evaluate(listOf(gatePersonBox), 11_000L, personFrame, w, h)
+        assertEquals(1, p2.keptBoxes.size)
+        assertTrue(p2.confirmed)
+        assertTrue(p2.emitAlert)
+        assertTrue(filter.filteredByMotion.get() >= 5L)
+    }
+
+    @Test
+    fun `CameraWorker does not thrash SD to HD during cooldown and preserves continuous_sd trigger label`() = runBlocking {
+        val dataDir = temp.newFolder("wthrash")
+        val db = NodeDatabase(File(dataDir, "iris-node.db"))
+        db.use {
+            val cam = CameraDevice(
+                serial = "cam2", name = "Gate", shared = false, adminToken = "",
+                serviceCodes = emptyMap(), ownerId = "", permissions = "", rawName = "Gate",
+            )
+            val cfg = NodeConfig(
+                storage = StorageConfig(dir = dataDir.absolutePath),
+                recording = RecordingConfig(
+                    mode = RecordingMode.SD_CONTINUOUS_HD_MOTION,
+                    motion = MotionConfig(postBufferSeconds = 10),
+                ),
+                cameras = CamerasConfig(
+                    overrides = mapOf(
+                        "cam2" to CameraOverride(
+                            detection = CameraDetectionOverride(mode = DetectionMode.LOCAL, saveSnapshots = false),
+                        ),
+                    ),
+                ),
+            )
+            val worker = CameraWorker(
+                device = cam, config = cfg, db = it, muxer = Mp4Muxer(dataDir),
+                statusClient = StatusClient(), agentClient = AgentClient(), alarmClient = AlarmClient(),
+                httpClient = OkHttpClient(), clientToken = "n_test",
+                ensureFreshDevice = { _, _ -> cam },
+            )
+            val scopeField = CameraWorker::class.java.getDeclaredField("parentScope").apply { isAccessible = true }
+            scopeField.set(worker, this)
+            val triggerField = CameraWorker::class.java.getDeclaredField("activeClipTrigger").apply { isAccessible = true }
+            triggerField.set(worker, "continuous_sd")
+            val pendingField = CameraWorker::class.java.getDeclaredField("pendingMotionTrigger").apply { isAccessible = true }
+            val t0 = 1_750_000_000_000L
+
+            // First alert switches SD->HD, stores pendingMotionTrigger, and keeps open SD clip label intact.
+            worker.handleLocalDetection(
+                LocalDetectionEvent(
+                    epochMs = t0, lens = DetectionLens.BOTTOM,
+                    boxes = listOf(NodeDetectionBoxDto(0.3, 0.2, 0.5, 0.8, 0.85)),
+                    maxConfidence = 0.85, emitAlert = true, rgbFrame = null, frameWidth = 640, frameHeight = 360,
+                ),
+            )
+            delay(50)
+            assertEquals("continuous_sd", triggerField.get(worker))
+            assertEquals("human", pendingField.get(worker))
+            assertEquals(com.makriq.iris.protocol.rps.StreamQuality.HD, worker.desiredStreamQuality(t0 + 2_000L))
+
+            // After HD window expires (back on SD, still inside cooldown), emitAlert=false must NOT re-trigger HD!
+            val afterExpiry = t0 + 25_000L
+            assertEquals(com.makriq.iris.protocol.rps.StreamQuality.SD, worker.desiredStreamQuality(afterExpiry))
+            worker.handleLocalDetection(
+                LocalDetectionEvent(
+                    epochMs = afterExpiry, lens = DetectionLens.BOTTOM,
+                    boxes = listOf(NodeDetectionBoxDto(0.6, 0.5, 0.74, 0.98, 0.42)),
+                    maxConfidence = 0.42, emitAlert = false, rgbFrame = null, frameWidth = 640, frameHeight = 360,
+                ),
+            )
+            assertEquals(com.makriq.iris.protocol.rps.StreamQuality.SD, worker.desiredStreamQuality(afterExpiry + 1_000L))
+            worker.stop()
+        }
+    }
+
+    @Test
+    fun `LocalDetector waits for keyframe after queue overflow`() {
+        val det = LocalDetector(
+            serial = "cam2",
+            config = DetectionConfig(mode = DetectionMode.LOCAL),
+            ffmpegBin = "ffmpeg",
+            onDetection = {},
+        )
+        val runningField = LocalDetector::class.java.getDeclaredField("running").apply { isAccessible = true }
+        (runningField.get(det) as java.util.concurrent.atomic.AtomicBoolean).set(true)
+        val awaitingField = LocalDetector::class.java.getDeclaredField("awaitingKeyframe").apply { isAccessible = true }
+        val awaiting = awaitingField.get(det) as java.util.concurrent.atomic.AtomicBoolean
+        val queueField = LocalDetector::class.java.getDeclaredField("videoQueue").apply { isAccessible = true }
+        val queue = queueField.get(det) as java.util.concurrent.ArrayBlockingQueue<*>
+
+        val pkt = byteArrayOf(0, 0, 0, 1, 0x40)
+        // Non-key before first keyframe is dropped.
+        det.offerVideoUnit(pkt, isKey = false)
+        assertEquals(0, queue.size)
+        assertTrue(awaiting.get())
+
+        // Keyframe clears awaitingKeyframe and fills queue.
+        det.offerVideoUnit(pkt, isKey = true)
+        assertFalse(awaiting.get())
+        assertEquals(1, queue.size)
+
+        // Fill remaining 63 slots + 1 overflow non-key -> clears queue and waits for next keyframe.
+        repeat(63) { det.offerVideoUnit(pkt, isKey = false) }
+        assertEquals(64, queue.size)
+        det.offerVideoUnit(pkt, isKey = false)
+        assertEquals(0, queue.size)
+        assertTrue(awaiting.get())
+
+        // Subsequent non-keyframe is ignored until a fresh keyframe arrives.
+        det.offerVideoUnit(pkt, isKey = false)
+        assertEquals(0, queue.size)
+        det.offerVideoUnit(pkt, isKey = true)
+        assertEquals(1, queue.size)
+        assertFalse(awaiting.get())
+    }
+
+    @Test
+    fun `NodeConfig parses motion gating and box ratio overrides with sanitization`() {
+        val raw = """
+            {
+              "detection": {
+                "motion": {
+                  "enabled": true,
+                  "pixelThreshold": 1,
+                  "minChangedRatio": 1.5,
+                  "maxGlobalChangedRatio": 0.02,
+                  "backgroundAlpha": 0.9
+                },
+                "minBoxWidth": 0.03,
+                "minAspectRatio": 0.10,
+                "maxAspectRatio": 0.70
+              }
+            }
+        """.trimIndent()
+        val det = NodeConfig.parse(raw).effectiveDetection("cam2")
+        assertTrue(det.motion.enabled)
+        assertEquals(3, det.motion.pixelThreshold)
+        assertEquals(1.0, det.motion.minChangedRatio, 1e-6)
+        assertEquals(0.1, det.motion.maxGlobalChangedRatio, 1e-6)
+        assertEquals(0.5, det.motion.backgroundAlpha, 1e-6)
+        assertEquals(0.03, det.minBoxWidth, 1e-6)
+        assertEquals(0.10, det.minAspectRatio, 1e-6)
+        assertEquals(0.70, det.maxAspectRatio, 1e-6)
+    }
+
     private fun assertArrayEqualsHelper(expected: ByteArray, actual: ByteArray) {
         assertTrue(expected.contentEquals(actual))
     }

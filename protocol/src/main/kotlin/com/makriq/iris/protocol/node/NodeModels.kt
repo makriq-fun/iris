@@ -129,6 +129,7 @@ data class NodeDetectionStatsDto(
     val rawDetections: Long = 0L,
     val filteredByZone: Long = 0L,
     val filteredBySize: Long = 0L,
+    val filteredByMotion: Long = 0L,
     val confirmedFrames: Long = 0L,
     val eventsTriggered: Long = 0L,
     val restarts: Long = 0L,
