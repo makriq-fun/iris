@@ -387,6 +387,50 @@ fun Application.configureIrisNodeModule(
             call.respondFile(file)
         }
 
+        get("/api/v1/cameras/{serial}/detections") {
+            call.requireAuth() ?: return@get
+            val serial = call.parameters["serial"].orEmpty()
+            if (serial.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, NodeErrorResponse("missing_serial"))
+                return@get
+            }
+            val limit = call.request.queryParameters["limit"]?.toIntOrNull() ?: 80
+            val rows = db.listLocalDetections(serial, limit)
+            call.respond(rows.map { hub.toDetectionDto(it) })
+        }
+
+        get("/api/v1/cameras/{serial}/detection/stats") {
+            call.requireAuth() ?: return@get
+            val serial = call.parameters["serial"].orEmpty()
+            if (serial.isBlank()) {
+                call.respond(HttpStatusCode.BadRequest, NodeErrorResponse("missing_serial"))
+                return@get
+            }
+            val stats = hub.detectionStats(serial)
+            if (stats == null) {
+                call.respond(HttpStatusCode.NotFound, NodeErrorResponse("camera_not_found"))
+                return@get
+            }
+            call.respond(stats)
+        }
+
+        get("/api/v1/detections/{id}/image") {
+            call.requireAuth() ?: return@get
+            val id = call.parameters["id"].orEmpty()
+            val row = db.getLocalDetection(id)
+            if (row == null || row.imagePath.isBlank()) {
+                call.respond(HttpStatusCode.NotFound, NodeErrorResponse("image_not_found"))
+                return@get
+            }
+            val file = File(dataDir, row.imagePath)
+            if (!file.exists()) {
+                call.respond(HttpStatusCode.NotFound, NodeErrorResponse("image_missing"))
+                return@get
+            }
+            call.response.header(HttpHeaders.CacheControl, "private, max-age=86400")
+            call.respondFile(file)
+        }
+
         webSocket("/api/v1/cameras/{serial}/live") {
             val header = call.request.headers[HttpHeaders.Authorization]
             val raw = when {

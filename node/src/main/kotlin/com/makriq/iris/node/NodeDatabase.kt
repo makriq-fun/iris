@@ -39,6 +39,32 @@ data class EventRow(
     val rawEvent: String,
     val channel: Int,
     val imagePath: String,
+    val source: String = "icsee",
+    val confidence: Double = 0.0,
+    val metadataJson: String = "",
+)
+
+data class LocalDetectionRow(
+    val id: String,
+    val serial: String,
+    val timeText: String,
+    val epochMs: Long,
+    val mode: String,
+    val lens: String,
+    val confidence: Double,
+    val boxCount: Int,
+    val boxesJson: String,
+    val imagePath: String,
+    val matchedIcseeEventId: String? = null,
+    val eventId: String? = null,
+)
+
+data class DetectionComparisonCounts(
+    val icseeEvents: Int,
+    val localDetections: Int,
+    val matchedIcsee: Int,
+    val localOnly: Int,
+    val icseeOnly: Int,
 )
 
 data class StorageStats(
@@ -111,12 +137,46 @@ class NodeDatabase(dbFile: File) : Closeable {
                     kind TEXT NOT NULL,
                     raw_event TEXT NOT NULL,
                     channel INTEGER NOT NULL DEFAULT 0,
-                    image_path TEXT NOT NULL DEFAULT ''
+                    image_path TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'icsee',
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    metadata_json TEXT NOT NULL DEFAULT ''
+                );
+                """.trimIndent(),
+            )
+            // Safe schema migrations for existing v1.2/v1.3/v1.4/v1.5 databases
+            runCatching {
+                st.execute("ALTER TABLE events ADD COLUMN source TEXT NOT NULL DEFAULT 'icsee';")
+            }
+            runCatching {
+                st.execute("ALTER TABLE events ADD COLUMN confidence REAL NOT NULL DEFAULT 0.0;")
+            }
+            runCatching {
+                st.execute("ALTER TABLE events ADD COLUMN metadata_json TEXT NOT NULL DEFAULT '';")
+            }
+            st.execute(
+                "CREATE INDEX IF NOT EXISTS idx_events_serial_time ON events(serial, epoch_ms DESC);",
+            )
+            st.execute(
+                """
+                CREATE TABLE IF NOT EXISTS local_detections (
+                    id TEXT PRIMARY KEY,
+                    serial TEXT NOT NULL,
+                    time_text TEXT NOT NULL,
+                    epoch_ms INTEGER NOT NULL,
+                    mode TEXT NOT NULL,
+                    lens TEXT NOT NULL,
+                    confidence REAL NOT NULL,
+                    box_count INTEGER NOT NULL,
+                    boxes_json TEXT NOT NULL DEFAULT '[]',
+                    image_path TEXT NOT NULL DEFAULT '',
+                    matched_icsee_event_id TEXT,
+                    event_id TEXT
                 );
                 """.trimIndent(),
             )
             st.execute(
-                "CREATE INDEX IF NOT EXISTS idx_events_serial_time ON events(serial, epoch_ms DESC);",
+                "CREATE INDEX IF NOT EXISTS idx_local_det_serial_time ON local_detections(serial, epoch_ms DESC);",
             )
         }
     }
@@ -385,8 +445,11 @@ class NodeDatabase(dbFile: File) : Closeable {
         }
         conn.prepareStatement(
             """
-            INSERT OR REPLACE INTO events(id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path)
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO events(
+                id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path,
+                source, confidence, metadata_json
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """.trimIndent(),
         ).use { ps ->
             ps.setString(1, row.id)
@@ -397,6 +460,9 @@ class NodeDatabase(dbFile: File) : Closeable {
             ps.setString(6, row.rawEvent)
             ps.setInt(7, row.channel)
             ps.setString(8, row.imagePath)
+            ps.setString(9, row.source)
+            ps.setDouble(10, row.confidence)
+            ps.setString(11, row.metadataJson)
             ps.executeUpdate()
         }
         !existed
@@ -405,7 +471,8 @@ class NodeDatabase(dbFile: File) : Closeable {
     fun listEvents(serial: String, limit: Int = 80): List<EventRow> = synchronized(lock) {
         conn.prepareStatement(
             """
-            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path
+            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path,
+                   source, confidence, metadata_json
             FROM events WHERE serial = ? ORDER BY epoch_ms DESC LIMIT ?
             """.trimIndent(),
         ).use { ps ->
@@ -420,7 +487,8 @@ class NodeDatabase(dbFile: File) : Closeable {
     fun listEventsSince(sinceEpochMs: Long, limit: Int = 50): List<EventRow> = synchronized(lock) {
         conn.prepareStatement(
             """
-            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path
+            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path,
+                   source, confidence, metadata_json
             FROM events WHERE epoch_ms > ? ORDER BY epoch_ms ASC LIMIT ?
             """.trimIndent(),
         ).use { ps ->
@@ -435,7 +503,8 @@ class NodeDatabase(dbFile: File) : Closeable {
     fun getEvent(id: String): EventRow? = synchronized(lock) {
         conn.prepareStatement(
             """
-            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path
+            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path,
+                   source, confidence, metadata_json
             FROM events WHERE id = ?
             """.trimIndent(),
         ).use { ps ->
@@ -447,7 +516,8 @@ class NodeDatabase(dbFile: File) : Closeable {
     fun listEventsOlderThan(cutoffEpochMs: Long, limit: Int = 500): List<EventRow> = synchronized(lock) {
         conn.prepareStatement(
             """
-            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path
+            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path,
+                   source, confidence, metadata_json
             FROM events WHERE epoch_ms < ? ORDER BY epoch_ms ASC LIMIT ?
             """.trimIndent(),
         ).use { ps ->
@@ -457,6 +527,173 @@ class NodeDatabase(dbFile: File) : Closeable {
                 buildList { while (rs.next()) add(rs.toEventRow()) }
             }
         }
+    }
+
+    fun findNearestIcseeEvent(
+        serial: String,
+        targetEpochMs: Long,
+        windowMs: Long = 30_000L,
+    ): EventRow? = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            SELECT id, serial, time_text, epoch_ms, kind, raw_event, channel, image_path,
+                   source, confidence, metadata_json
+            FROM events
+            WHERE serial = ? AND source = 'icsee' AND kind IN ('HUMAN', 'MOTION')
+              AND epoch_ms BETWEEN ? AND ?
+            ORDER BY ABS(epoch_ms - ?) ASC
+            LIMIT 1
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, serial)
+            ps.setLong(2, targetEpochMs - windowMs)
+            ps.setLong(3, targetEpochMs + windowMs)
+            ps.setLong(4, targetEpochMs)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.toEventRow() else null }
+        }
+    }
+
+    fun insertLocalDetection(row: LocalDetectionRow) = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            INSERT OR REPLACE INTO local_detections(
+                id, serial, time_text, epoch_ms, mode, lens, confidence, box_count,
+                boxes_json, image_path, matched_icsee_event_id, event_id
+            )
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, row.id)
+            ps.setString(2, row.serial)
+            ps.setString(3, row.timeText)
+            ps.setLong(4, row.epochMs)
+            ps.setString(5, row.mode)
+            ps.setString(6, row.lens)
+            ps.setDouble(7, row.confidence)
+            ps.setInt(8, row.boxCount)
+            ps.setString(9, row.boxesJson)
+            ps.setString(10, row.imagePath)
+            ps.setString(11, row.matchedIcseeEventId)
+            ps.setString(12, row.eventId)
+            ps.executeUpdate()
+        }
+    }
+
+    fun linkUnmatchedDetectionsToIcseeEvent(
+        serial: String,
+        icseeEventId: String,
+        eventEpochMs: Long,
+        windowMs: Long = 30_000L,
+    ): Int = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            UPDATE local_detections
+            SET matched_icsee_event_id = ?
+            WHERE serial = ?
+              AND matched_icsee_event_id IS NULL
+              AND epoch_ms BETWEEN ? AND ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, icseeEventId)
+            ps.setString(2, serial)
+            ps.setLong(3, eventEpochMs - windowMs)
+            ps.setLong(4, eventEpochMs + windowMs)
+            ps.executeUpdate()
+        }
+    }
+
+    fun listLocalDetections(serial: String, limit: Int = 80): List<LocalDetectionRow> = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            SELECT id, serial, time_text, epoch_ms, mode, lens, confidence, box_count,
+                   boxes_json, image_path, matched_icsee_event_id, event_id
+            FROM local_detections WHERE serial = ? ORDER BY epoch_ms DESC LIMIT ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, serial)
+            ps.setInt(2, limit.coerceIn(1, 500))
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.toLocalDetectionRow()) }
+            }
+        }
+    }
+
+    fun getLocalDetection(id: String): LocalDetectionRow? = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            SELECT id, serial, time_text, epoch_ms, mode, lens, confidence, box_count,
+                   boxes_json, image_path, matched_icsee_event_id, event_id
+            FROM local_detections WHERE id = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, id)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.toLocalDetectionRow() else null }
+        }
+    }
+
+    fun listLocalDetectionsOlderThan(cutoffEpochMs: Long, limit: Int = 500): List<LocalDetectionRow> = synchronized(lock) {
+        conn.prepareStatement(
+            """
+            SELECT id, serial, time_text, epoch_ms, mode, lens, confidence, box_count,
+                   boxes_json, image_path, matched_icsee_event_id, event_id
+            FROM local_detections WHERE epoch_ms < ? ORDER BY epoch_ms ASC LIMIT ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setLong(1, cutoffEpochMs)
+            ps.setInt(2, limit)
+            ps.executeQuery().use { rs ->
+                buildList { while (rs.next()) add(rs.toLocalDetectionRow()) }
+            }
+        }
+    }
+
+    fun deleteLocalDetection(id: String) = synchronized(lock) {
+        conn.prepareStatement("DELETE FROM local_detections WHERE id = ?").use { ps ->
+            ps.setString(1, id)
+            ps.executeUpdate()
+        }
+    }
+
+    fun detectionComparisonCounts(
+        serial: String,
+        sinceEpochMs: Long,
+        matchWindowMs: Long = 30_000L,
+    ): DetectionComparisonCounts = synchronized(lock) {
+        val icseeTimes = conn.prepareStatement(
+            """
+            SELECT epoch_ms FROM events
+            WHERE serial = ? AND source = 'icsee' AND kind IN ('HUMAN', 'MOTION') AND epoch_ms >= ?
+            ORDER BY epoch_ms ASC
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, serial)
+            ps.setLong(2, sinceEpochMs)
+            ps.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getLong(1)) } }
+        }
+        val localTimes = conn.prepareStatement(
+            """
+            SELECT epoch_ms FROM local_detections
+            WHERE serial = ? AND epoch_ms >= ?
+            ORDER BY epoch_ms ASC
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, serial)
+            ps.setLong(2, sinceEpochMs)
+            ps.executeQuery().use { rs -> buildList { while (rs.next()) add(rs.getLong(1)) } }
+        }
+        val matchedIcsee = icseeTimes.count { itMs ->
+            localTimes.any { lt -> kotlin.math.abs(lt - itMs) <= matchWindowMs }
+        }
+        val matchedLocal = localTimes.count { lt ->
+            icseeTimes.any { itMs -> kotlin.math.abs(lt - itMs) <= matchWindowMs }
+        }
+        DetectionComparisonCounts(
+            icseeEvents = icseeTimes.size,
+            localDetections = localTimes.size,
+            matchedIcsee = matchedIcsee,
+            localOnly = (localTimes.size - matchedLocal).coerceAtLeast(0),
+            icseeOnly = (icseeTimes.size - matchedIcsee).coerceAtLeast(0),
+        )
     }
 
     fun deleteEvent(id: String) = synchronized(lock) {
@@ -494,6 +731,24 @@ class NodeDatabase(dbFile: File) : Closeable {
         rawEvent = getString(6),
         channel = getInt(7),
         imagePath = getString(8),
+        source = getString(9) ?: "icsee",
+        confidence = getDouble(10),
+        metadataJson = getString(11) ?: "",
+    )
+
+    private fun java.sql.ResultSet.toLocalDetectionRow() = LocalDetectionRow(
+        id = getString(1),
+        serial = getString(2),
+        timeText = getString(3),
+        epochMs = getLong(4),
+        mode = getString(5),
+        lens = getString(6),
+        confidence = getDouble(7),
+        boxCount = getInt(8),
+        boxesJson = getString(9) ?: "[]",
+        imagePath = getString(10) ?: "",
+        matchedIcseeEventId = getString(11),
+        eventId = getString(12),
     )
 
     companion object {

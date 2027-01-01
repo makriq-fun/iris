@@ -33,8 +33,47 @@
     },
     "sdSyncIntervalMinutes": 10
   },
+  "detection": {
+    "mode": "icsee",
+    "lens": "bottom",
+    "fps": 2,
+    "inputWidth": 640,
+    "inputHeight": 384,
+    "confidence": 0.4,
+    "confirm": {
+      "hits": 2,
+      "window": 3,
+      "maxWindowSeconds": 4.0
+    },
+    "motion": {
+      "enabled": true,
+      "pixelThreshold": 14,
+      "minChangedRatio": 0.08,
+      "maxGlobalChangedRatio": 0.60,
+      "backgroundAlpha": 0.04
+    },
+    "cooldownSeconds": 30,
+    "minBoxWidth": 0.025,
+    "minAspectRatio": 0.08,
+    "maxAspectRatio": 0.75,
+    "threads": 2,
+    "cpuCores": "",
+    "fp16": true,
+    "saveSnapshots": true,
+    "annotateSnapshots": true,
+    "excludeZones": []
+  },
   "cameras": {
     "only": [],
-    "overrides": {}
+    "overrides": {
+      "EXAMPLE_CAMERA_SERIAL": {
+        "detection": {
+          "mode": "compare",
+          "lens": "bottom",
+          "cpuCores": "0,1",
+          "excludeZones": []
+        }
+      }
+    }
   }
 }
