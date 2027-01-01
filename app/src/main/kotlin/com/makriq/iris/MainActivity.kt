@@ -54,6 +54,7 @@ class MainActivity : ComponentActivity() {
                 serial = serial,
                 recordingId = recId,
                 seekMs = seekMs,
+                eventTime = intent.getLongExtra(EventNotificationManager.EXTRA_EVENT_TIME, 0L),
             )
         }
     }

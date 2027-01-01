@@ -66,12 +66,15 @@ data class PlaybackState(
     val ptzActive: PtzDirection? = null,
     val recording: RecordingEntry? = null,
     val nodeRecordingId: String? = null,
+    val clipStartMs: Long = 0L,
+    val nextStartMs: Long? = null,
     val isCurrentPinned: Boolean = false,
     val isSeekable: Boolean = false,
     val isMediaPaused: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1f,
+    val automaticSpeed: Boolean = false,
     val hasNextArchive: Boolean = false,
     val infoMessage: String? = null,
 ) {
@@ -144,6 +147,8 @@ class LivePlayer(
     private var desiredInitialSeekMs: Long = 0L
     private var archivePlaylist: List<ArchiveItem> = emptyList()
     private var currentSpeed: Float = 1f
+    private var automaticSpeed = false
+    private var resumePaused = false
     private var isForegroundPaused = false
 
     @Volatile
@@ -242,6 +247,8 @@ class LivePlayer(
             audioOn = !audio.isMuted,
             recording = archive?.entry,
             nodeRecordingId = archive?.nodeRecordingId,
+            clipStartMs = archive?.startEpochMs ?: 0L,
+            positionMs = desiredInitialSeekMs,
             isCurrentPinned = archive?.pinned ?: false,
             isSeekable = isNodeMp4,
             durationMs = (archive?.entry?.durationSeconds ?: 0) * 1000L,
@@ -265,9 +272,65 @@ class LivePlayer(
         restartStream()
     }
 
+    fun updatePlaylist(items: List<ArchiveItem>) {
+        archivePlaylist = items
+        val current = desiredArchive ?: return
+        val resolved = items.find { it.nodeRecordingId == current.nodeRecordingId } ?: return
+        desiredArchive = resolved
+        _state.update {
+            it.copy(
+                recording = resolved.entry,
+                clipStartMs = resolved.startEpochMs,
+                isCurrentPinned = resolved.pinned,
+                hasNextArchive = findNextArchiveItem() != null,
+            )
+        }
+        val exo = exoPlayer ?: return
+        val node = container.account.currentNodeClient ?: return
+        val ended = exo.playbackState == Player.STATE_ENDED
+        if (queueNext(exo, node) && ended) {
+            exo.seekToNextMediaItem()
+            exo.prepare()
+        } else if (ended) {
+            _state.update { it.copy(nextStartMs = findNextArchiveItem()?.startEpochMs) }
+        }
+    }
+
+    private fun NodeClient.media(id: String) =
+        MediaItem.Builder().setMediaId(id).setUri(recordingUrl(id)).build()
+
+    // Keep one segment buffered ahead. Long outages require an explicit jump.
+    private fun queueNext(player: ExoPlayer, node: NodeClient): Boolean {
+        if (player.mediaItemCount == 0 || player.hasNextMediaItem()) return false
+        val current = desiredArchive ?: return false
+        val next = findNextArchiveItem()?.takeIf { it.follows(current) } ?: return false
+        player.addMediaItem(node.media(next.nodeRecordingId ?: return false))
+        return true
+    }
+
+    fun seekArchive(item: ArchiveItem, offset: Long) {
+        val exo = exoPlayer
+        if (exo == null) {
+            playArchive(item, offset)
+            return
+        }
+        val node = container.account.currentNodeClient ?: return
+        val id = item.nodeRecordingId ?: return
+        val index = (0 until exo.mediaItemCount).firstOrNull { exo.getMediaItemAt(it).mediaId == id }
+        val ended = exo.playbackState == Player.STATE_ENDED
+        if (index == null) {
+            exo.setMediaItem(node.media(id), offset)
+            exo.prepare()
+        } else {
+            exo.seekTo(index, offset)
+        }
+        if (ended) exo.play()
+        _state.update { it.copy(positionMs = offset, phase = PlayPhase.Streaming, nextStartMs = null) }
+    }
+
     fun playNextArchive(): Boolean {
         val next = findNextArchiveItem() ?: return false
-        playArchive(next, initialSeekMs = 0L, playlist = archivePlaylist)
+        seekArchive(next, 0L)
         return true
     }
 
@@ -329,7 +392,7 @@ class LivePlayer(
     fun togglePlayPause() {
         val exo = exoPlayer ?: return
         mainHandler.post {
-            if (exo.isPlaying) {
+            if (exo.playWhenReady && exo.playbackState != Player.STATE_ENDED) {
                 exo.pause()
                 _state.update { it.copy(isMediaPaused = true) }
             } else {
@@ -343,16 +406,18 @@ class LivePlayer(
     }
 
     fun cyclePlaybackSpeed() {
-        val next = when {
-            currentSpeed < 1.5f -> 2f
-            currentSpeed < 3f -> 4f
+        val enableAuto = !automaticSpeed && currentSpeed == 4f &&
+            archivePlaylist.any { it.triggerKind == "continuous_sd" }
+        currentSpeed = when {
+            automaticSpeed -> 1f
+            enableAuto -> desiredArchive?.reviewSpeed() ?: 1f
+            currentSpeed == 1f -> 2f
+            currentSpeed == 2f -> 4f
             else -> 1f
         }
-        currentSpeed = next
-        exoPlayer?.let { exo ->
-            mainHandler.post { exo.setPlaybackSpeed(next) }
-        }
-        _state.update { it.copy(playbackSpeed = next) }
+        automaticSpeed = enableAuto
+        exoPlayer?.setPlaybackSpeed(currentSpeed)
+        _state.update { it.copy(playbackSpeed = currentSpeed, automaticSpeed = automaticSpeed) }
     }
 
     fun seekTo(positionMs: Long) {
@@ -380,6 +445,10 @@ class LivePlayer(
 
     fun onBackground() {
         if (isForegroundPaused) return
+        exoPlayer?.let {
+            desiredInitialSeekMs = it.currentPosition
+            resumePaused = !it.playWhenReady
+        }
         isForegroundPaused = true
         scope.launch {
             lifecycleMutex.withLock {
@@ -397,7 +466,8 @@ class LivePlayer(
 
     fun release() {
         ptzChannel.close()
-        scope.launch {
+        // ViewModelScope is already cancelled when onCleared runs.
+        CoroutineScope(Dispatchers.Main.immediate).launch {
             lifecycleMutex.withLock {
                 stopStreamLocked()
                 decoder.release()
@@ -439,6 +509,8 @@ class LivePlayer(
                     audioOn = !audio.isMuted,
                     recording = archive?.entry,
                     nodeRecordingId = archive?.nodeRecordingId,
+                    clipStartMs = archive?.startEpochMs ?: 0L,
+                    positionMs = initialSeek,
                     isCurrentPinned = archive?.pinned ?: false,
                     isSeekable = isNodeMp4,
                     durationMs = (archive?.entry?.durationSeconds ?: 0) * 1000L,
@@ -466,8 +538,8 @@ class LivePlayer(
         activeWebSocket = null
         activeConnection?.close()
         activeConnection = null
-        releaseExoPlayer()
         streamJob?.cancelAndJoin()
+        releaseExoPlayer()
         streamJob = null
         audio.stop()
     }
@@ -478,9 +550,7 @@ class LivePlayer(
         recordingId: String,
         initialSeekMs: Long,
     ) {
-        val url = node.recordingUrl(recordingId)
         val finished = CompletableDeferred<Unit>()
-        var autoAdvanceToNext = false
         withContext(Dispatchers.Main) {
             val dataSourceFactory = OkHttpDataSource.Factory(node.http)
             val player = ExoPlayer.Builder(context)
@@ -493,6 +563,32 @@ class LivePlayer(
 
             player.addListener(
                 object : Player.Listener {
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        if (player !== exoPlayer || mediaItem == null) return
+                        val item = archivePlaylist.find { it.nodeRecordingId == mediaItem.mediaId } ?: return
+                        desiredArchive = item
+                        if (automaticSpeed) {
+                            currentSpeed = item.reviewSpeed()
+                            player.setPlaybackSpeed(currentSpeed)
+                        }
+                        desiredInitialSeekMs = player.currentPosition
+                        _state.update {
+                            it.copy(
+                                recording = item.entry,
+                                nodeRecordingId = item.nodeRecordingId,
+                                clipStartMs = item.startEpochMs,
+                                playbackSpeed = currentSpeed,
+                                automaticSpeed = automaticSpeed,
+                                durationMs = item.entry.durationSeconds * 1000L,
+                                positionMs = player.currentPosition,
+                                isCurrentPinned = item.pinned,
+                                hasNextArchive = findNextArchiveItem() != null,
+                                nextStartMs = null,
+                            )
+                        }
+                        queueNext(player, node)
+                    }
+
                     override fun onVideoSizeChanged(videoSize: VideoSize) {
                         if (videoSize.width > 0 && videoSize.height > 0) {
                             val aspect = videoSize.width.toFloat() / videoSize.height.toFloat()
@@ -520,17 +616,13 @@ class LivePlayer(
                                 }
                             }
                             Player.STATE_ENDED -> {
-                                if (findNextArchiveItem() != null) {
-                                    autoAdvanceToNext = true
-                                    finished.complete(Unit)
-                                } else {
-                                    _state.update {
-                                        it.copy(
-                                            phase = PlayPhase.PlaybackFinished,
-                                            isMediaPaused = true,
-                                            positionMs = it.durationMs,
-                                        )
-                                    }
+                                _state.update {
+                                    it.copy(
+                                        phase = PlayPhase.PlaybackFinished,
+                                        isMediaPaused = true,
+                                        positionMs = it.durationMs,
+                                        nextStartMs = findNextArchiveItem()?.startEpochMs,
+                                    )
                                 }
                             }
                             else -> Unit
@@ -554,12 +646,10 @@ class LivePlayer(
                     }
                 },
             )
-            player.setMediaItem(MediaItem.fromUri(url))
+            player.setMediaItem(node.media(recordingId), initialSeekMs)
             player.prepare()
-            if (initialSeekMs > 0L) {
-                player.seekTo(initialSeekMs)
-            }
-            player.play()
+            player.playWhenReady = !resumePaused
+            resumePaused = false
         }
 
         // Track ExoPlayer playback position smoothly.
@@ -573,26 +663,14 @@ class LivePlayer(
                     current.copy(
                         positionMs = pos,
                         durationMs = dur ?: current.durationMs,
-                        isMediaPaused = !player.isPlaying && current.phase is PlayPhase.Streaming,
+                        isMediaPaused = !player.playWhenReady || player.playbackState == Player.STATE_ENDED,
                     )
                 }
                 delay(250L)
             }
         }
 
-        try {
-            finished.await()
-        } catch (cancel: CancellationException) {
-            throw cancel
-        }
-
-        if (autoAdvanceToNext && scope.isActive && !isForegroundPaused) {
-            findNextArchiveItem()?.let { next ->
-                scope.launch {
-                    playArchive(next, initialSeekMs = 0L, playlist = archivePlaylist)
-                }
-            }
-        }
+        finished.await()
     }
 
     private suspend fun releaseExoPlayer() {

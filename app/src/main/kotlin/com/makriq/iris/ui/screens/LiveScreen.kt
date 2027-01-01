@@ -77,6 +77,9 @@ import androidx.compose.material3.LocalMinimumInteractiveComponentSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
@@ -116,6 +119,10 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import com.makriq.iris.media.PlayPhase
 import com.makriq.iris.media.PlaybackState
+import com.makriq.iris.media.ArchiveTimeline
+import com.makriq.iris.media.atTime
+import com.makriq.iris.media.clockAt
+import com.makriq.iris.media.eventStart
 import com.makriq.iris.protocol.ams.CameraDevice
 import com.makriq.iris.protocol.rps.PtzDirection
 import com.makriq.iris.protocol.rps.StreamQuality
@@ -151,6 +158,8 @@ internal fun computeEffectiveVideoAspect(
 @Composable
 fun LiveScreen(
     device: CameraDevice,
+    cameras: List<CameraDevice>,
+    onSwitchCamera: suspend (String, Long) -> Boolean,
     isNodeMode: Boolean,
     state: PlaybackState,
     initialLensMode: LensViewMode = LensViewMode.BOTH,
@@ -160,6 +169,8 @@ fun LiveScreen(
     onToggleAudio: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onCycleSpeed: () -> Unit,
+    timeline: ArchiveTimeline,
+    onSeekTime: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onPlayNextArchive: () -> Unit,
     onClearInfoMessage: () -> Unit,
@@ -375,6 +386,7 @@ fun LiveScreen(
                     },
                     onQuality = onQuality,
                     onRetry = onRetry,
+                    onNext = onPlayNextArchive,
                     onReturnToLive = onReturnToLive,
                     modifier = Modifier.fillMaxSize(),
                 ) {
@@ -466,6 +478,15 @@ fun LiveScreen(
             ) {
                 LiveTopBar(
                     cameraName = device.name,
+                    cameras = cameras.filter { it.serial != device.serial },
+                    onCamera = { serial ->
+                        val time = state.clipStartMs + state.positionMs
+                        scope.launch {
+                            if (!onSwitchCamera(serial, time)) {
+                                snackbar.showSnackbar("Нет доступной записи в ${clockAt(time)}")
+                            }
+                        }
+                    },
                     state = state,
                     onBack = onBack,
                     onReturnToLive = onReturnToLive,
@@ -510,6 +531,7 @@ fun LiveScreen(
                             },
                             onQuality = onQuality,
                             onRetry = onRetry,
+                            onNext = onPlayNextArchive,
                             onReturnToLive = onReturnToLive,
                             modifier = Modifier.fillMaxSize(),
                         ) {
@@ -559,10 +581,28 @@ fun LiveScreen(
                     exit = fadeOut() + shrinkVertically(),
                 ) {
                     NodeSeekBar(
+                        timeline = timeline,
+                        start = state.clipStartMs,
+                        onSeekTime = { target ->
+                            if (timeline.clips.atTime(target) != null) onSeekTime(target)
+                            else scope.launch {
+                                val next = timeline.clips.firstOrNull { it.startEpochMs > target }
+                                snackbar.currentSnackbarData?.dismiss()
+                                val result = snackbar.showSnackbar(
+                                    "Нет записи в ${clockAt(target)}",
+                                    next?.let { "С ${clockAt(it.startEpochMs)}" },
+                                    duration = androidx.compose.material3.SnackbarDuration.Short,
+                                )
+                                if (next != null && result == androidx.compose.material3.SnackbarResult.ActionPerformed) {
+                                    onSeekTime(next.startEpochMs)
+                                }
+                            }
+                        },
                         positionMs = state.positionMs,
                         durationMs = state.durationMs,
                         isPaused = state.isMediaPaused,
                         playbackSpeed = state.playbackSpeed,
+                        automaticSpeed = state.automaticSpeed,
                         isPinned = state.isCurrentPinned,
                         hasNextArchive = state.hasNextArchive,
                         onTogglePlayPause = onTogglePlayPause,
@@ -590,6 +630,12 @@ fun LiveScreen(
                     )
                 }
 
+                if (state.isLive && timeline.origin > 0) {
+                    val start = timeline.clips.eventStart(timeline.origin)
+                    FilledTonalButton(onClick = { start?.let(onSeekTime) }, enabled = start != null) {
+                        Text(if (start == null) "Запись события пока недоступна" else "К событию · ${clockAt(timeline.origin)}")
+                    }
+                }
                 AnimatedVisibility(
                     visible = showPtz && state.isLive,
                     enter = fadeIn(MaterialTheme.motionScheme.defaultEffectsSpec()) +
@@ -658,6 +704,8 @@ private fun applyLensTransform(tv: TextureView, mode: LensViewMode) {
 @Composable
 private fun LiveTopBar(
     cameraName: String,
+    cameras: List<CameraDevice>,
+    onCamera: (String) -> Unit,
     state: PlaybackState,
     onBack: () -> Unit,
     onReturnToLive: () -> Unit,
@@ -689,7 +737,11 @@ private fun LiveTopBar(
                     is PlayPhase.Streaming -> if (state.isLive) {
                         "Прямой эфир"
                     } else {
-                        "Архив · ${state.recording?.startTime?.substringAfter(' ').orEmpty()}"
+                        if (state.clipStartMs > 0) {
+                            val day = java.time.Instant.ofEpochMilli(state.clipStartMs + state.positionMs)
+                                .atZone(java.time.ZoneId.systemDefault()).toLocalDate()
+                            listOfNotNull("Архив", formatArchiveDayChip(day), state.resolution).joinToString(" · ")
+                        } else "Архив · ${state.recording?.startTime?.substringAfter(' ').orEmpty()}"
                     }
                     is PlayPhase.Connecting -> phase.stage
                     is PlayPhase.PlaybackFinished -> "Запись завершена"
@@ -702,6 +754,22 @@ private fun LiveTopBar(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
+        }
+        if (state.clipStartMs > 0 && cameras.isNotEmpty()) {
+            var expanded by remember { mutableStateOf(false) }
+            Box {
+                IconButton(onClick = { expanded = true }) {
+                    Icon(Icons.Rounded.KeyboardArrowDown, "Другая камера в это время")
+                }
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    cameras.forEach { camera ->
+                        DropdownMenuItem(text = { Text(camera.name) }, onClick = {
+                            expanded = false
+                            onCamera(camera.serial)
+                        })
+                    }
+                }
+            }
         }
         if (state.phase is PlayPhase.Streaming && state.isLive) {
             LiveBadge()
@@ -729,6 +797,7 @@ private fun VideoViewportContainer(
     onTransform: (pan: Offset, zoom: Float) -> Unit,
     onQuality: (StreamQuality) -> Unit,
     onRetry: () -> Unit,
+    onNext: () -> Unit,
     onReturnToLive: () -> Unit,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit,
@@ -882,7 +951,7 @@ private fun VideoViewportContainer(
                             )
                             Spacer(Modifier.height(12.dp))
                             Text(
-                                text = "Запись завершена",
+                                text = if (state.nextStartMs != null) "Перерыв в записи" else "Конец доступной записи",
                                 style = MaterialTheme.typography.titleLarge,
                                 color = Color.White,
                             )
@@ -891,10 +960,11 @@ private fun VideoViewportContainer(
                                 FilledTonalButton(onClick = onRetry, shapes = ButtonDefaults.shapes()) {
                                     Text("Повторить")
                                 }
-                                Button(onClick = onReturnToLive, shapes = ButtonDefaults.shapes()) {
+                                val next = state.nextStartMs
+                                Button(onClick = if (next != null) onNext else onReturnToLive, shapes = ButtonDefaults.shapes()) {
                                     Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("В прямой эфир")
+                                    Text(if (next != null) "С ${clockAt(next)}" else "В прямой эфир")
                                 }
                             }
                         }
@@ -1196,14 +1266,18 @@ private fun PtzDirectionKey(
 
 @Composable
 private fun NodeSeekBar(
+    start: Long,
     positionMs: Long,
     durationMs: Long,
     isPaused: Boolean,
     playbackSpeed: Float,
+    automaticSpeed: Boolean,
     isPinned: Boolean,
     hasNextArchive: Boolean,
     onTogglePlayPause: () -> Unit,
     onCycleSpeed: () -> Unit,
+    timeline: ArchiveTimeline,
+    onSeekTime: (Long) -> Unit,
     onSeekTo: (Long) -> Unit,
     onPlayNext: () -> Unit,
     onTogglePin: () -> Unit,
@@ -1214,6 +1288,7 @@ private fun NodeSeekBar(
     val sliderFraction = draggingValue ?: (positionMs.toFloat() / safeDuration.toFloat()).coerceIn(0f, 1f)
     val shownPosMs = draggingValue?.let { (it * safeDuration).toLong() } ?: positionMs
     val speedLabel = when {
+        automaticSpeed -> "Авто"
         playbackSpeed >= 3.5f -> "4×"
         playbackSpeed >= 1.5f -> "2×"
         else -> "1×"
@@ -1231,40 +1306,50 @@ private fun NodeSeekBar(
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 6.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = formatPlaybackMs(shownPosMs),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Slider(
-                    value = sliderFraction,
-                    onValueChange = { draggingValue = it },
-                    onValueChangeFinished = {
-                        val target = draggingValue?.let { (it * safeDuration).toLong() }
-                        draggingValue = null
-                        if (target != null) onSeekTo(target)
-                    },
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 8.dp),
-                )
-                Text(
-                    text = formatPlaybackMs(safeDuration),
-                    style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            val hasTimeline = start > 0 && timeline.clips.isNotEmpty()
+            if (hasTimeline) {
+                TimeRuler(timeline, start + positionMs, onSeekTime)
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = formatPlaybackMs(shownPosMs),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Slider(
+                        value = sliderFraction,
+                        onValueChange = { draggingValue = it },
+                        onValueChangeFinished = {
+                            val target = draggingValue?.let { (it * safeDuration).toLong() }
+                            draggingValue = null
+                            if (target != null) onSeekTo(target)
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 8.dp),
+                    )
+                    Text(
+                        text = formatPlaybackMs(safeDuration),
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
-
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
+                horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-                IconButton(shapes = IconButtonDefaults.shapes(), onClick = { onSeekTo((positionMs - 10_000L).coerceAtLeast(0L)) }) {
+                TextButton(onClick = onCycleSpeed, contentPadding = PaddingValues(0.dp), modifier = Modifier.width(40.dp)) {
+                    Text(speedLabel, style = MaterialTheme.typography.labelMedium)
+                }
+                IconButton(onClick = {
+                    if (hasTimeline) onSeekTime(start + positionMs - 10_000)
+                    else onSeekTo((positionMs - 10_000L).coerceAtLeast(0L))
+                }) {
                     Icon(Icons.Rounded.Replay10, "Назад на 10 секунд")
                 }
                 IconButton(shapes = IconButtonDefaults.shapes(), onClick = onTogglePlayPause) {
@@ -1273,34 +1358,17 @@ private fun NodeSeekBar(
                         contentDescription = if (isPaused) "Воспроизвести" else "Пауза",
                     )
                 }
-                IconButton(shapes = IconButtonDefaults.shapes(), onClick = { onSeekTo((positionMs + 10_000L).coerceAtMost(safeDuration)) }) {
+                IconButton(onClick = {
+                    if (hasTimeline) onSeekTime(start + positionMs + 10_000)
+                    else onSeekTo((positionMs + 10_000L).coerceAtMost(safeDuration))
+                }) {
                     Icon(Icons.Rounded.Forward10, "Вперёд на 10 секунд")
                 }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
                 if (hasNextArchive) {
-                    IconButton(shapes = IconButtonDefaults.shapes(), onClick = onPlayNext) {
-                        Icon(
-                            imageVector = Icons.Rounded.SkipNext,
-                            contentDescription = "Следующая запись",
-                        )
+                    IconButton(onClick = onPlayNext) {
+                        Icon(Icons.Rounded.SkipNext, "Следующая запись")
                     }
                 }
-                FilledTonalButton(
-                    onClick = onCycleSpeed,
-                    shapes = ButtonDefaults.shapes(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp),
-                ) {
-                    Text(
-                        text = speedLabel,
-                        style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
-                    )
-                }
-                Spacer(Modifier.weight(1f))
                 IconButton(shapes = IconButtonDefaults.shapes(), onClick = onTogglePin) {
                     Icon(
                         imageVector = if (isPinned) Icons.Rounded.Bookmark else Icons.Outlined.BookmarkBorder,

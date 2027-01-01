@@ -9,6 +9,8 @@ import com.makriq.iris.core.AppError
 import com.makriq.iris.core.toAppError
 import com.makriq.iris.data.AccountState
 import com.makriq.iris.data.AppContainer
+import com.makriq.iris.data.NodeClient
+import com.makriq.iris.protocol.node.NodeEventDto
 import com.makriq.iris.protocol.alarm.AlarmClient
 import com.makriq.iris.protocol.alarm.AlarmEvent
 import com.makriq.iris.protocol.alarm.EventKind
@@ -119,28 +121,7 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
     private suspend fun fetchCamera(serial: String, isRefresh: Boolean): List<AlarmEvent> {
         val node = container.account.currentNodeClient
         return if (node != null) {
-            node.fetchEvents(serial = serial, limit = 80).map { dto ->
-                val kind = runCatching { EventKind.valueOf(dto.kind.uppercase()) }
-                    .getOrElse { AlarmClient.classify(dto.rawEvent) }
-                val parsedTime = runCatching {
-                    LocalDateTime.parse(dto.timeText, AlarmClient.TIME_FORMAT)
-                }.getOrNull()
-                AlarmEvent(
-                    id = dto.id,
-                    timeText = dto.timeText,
-                    time = parsedTime,
-                    kind = kind,
-                    rawEvent = dto.rawEvent,
-                    channel = dto.channel,
-                    imageUrl = if (dto.hasImage) node.eventImageUrl(dto.imagePath) else "",
-                    deviceUt = 0L,
-                    deviceTz = "",
-                    serial = dto.serial.ifBlank { serial },
-                    epochMs = dto.epochMs,
-                    recordingId = dto.recordingId,
-                    recordingOffsetSeconds = dto.recordingOffsetSeconds,
-                )
-            }
+            node.fetchEvents(serial = serial, limit = 80).map { node.toAlarmEvent(it, serial) }
         } else {
             val fresh = container.account.ensureFreshDevice(serial, force = isRefresh)
                 ?: error("Камера не найдена")
@@ -166,4 +147,29 @@ class EventsViewModel(private val container: AppContainer) : ViewModel() {
                     EventsViewModel(container) as T
             }
     }
+}
+
+internal fun NodeClient.toAlarmEvent(dto: NodeEventDto, serial: String): AlarmEvent {
+    val kind = runCatching { EventKind.valueOf(dto.kind.uppercase()) }
+        .getOrElse { AlarmClient.classify(dto.rawEvent) }
+    val parsedTime = if (dto.epochMs > 0) {
+        LocalDateTime.ofInstant(java.time.Instant.ofEpochMilli(dto.epochMs), java.time.ZoneId.systemDefault())
+    } else {
+        runCatching { LocalDateTime.parse(dto.timeText, AlarmClient.TIME_FORMAT) }.getOrNull()
+    }
+    return AlarmEvent(
+        id = dto.id,
+        timeText = parsedTime?.format(AlarmClient.TIME_FORMAT) ?: dto.timeText,
+        time = parsedTime,
+        kind = kind,
+        rawEvent = dto.rawEvent,
+        channel = dto.channel,
+        imageUrl = if (dto.hasImage) eventImageUrl(dto.imagePath) else "",
+        deviceUt = 0L,
+        deviceTz = "",
+        serial = dto.serial.ifBlank { serial },
+        epochMs = dto.epochMs,
+        recordingId = dto.recordingId,
+        recordingOffsetSeconds = dto.recordingOffsetSeconds,
+    )
 }

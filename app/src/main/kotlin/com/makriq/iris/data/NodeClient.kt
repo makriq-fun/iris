@@ -82,6 +82,13 @@ class NodeClient(
         json.decodeFromString(ListSerializer(NodeRecordingDto.serializer()), text)
     }
 
+    suspend fun recordingWindow(serial: String, from: Long, to: Long): List<NodeRecordingDto> =
+        withContext(Dispatchers.IO) {
+            val query = "fromEpochMs=$from&toEpochMs=$to"
+            val text = getText("/api/v1/cameras/${encode(serial)}/recordings?$query")
+            json.decodeFromString(ListSerializer(NodeRecordingDto.serializer()), text)
+        }
+
     suspend fun fetchRecordingDays(serial: String): List<NodeRecordingDayDto> =
         withContext(Dispatchers.IO) {
             val encodedSerial = encode(serial)
